@@ -1,0 +1,35 @@
+# Copy to config.toml. Environment variables override these values:
+# PUSH_SERVER_LISTEN, PUSH_SERVER_PUBLIC_URL, PUSH_SERVER_CONTACT, PUSH_SERVER_TRUST_PROXY_HEADERS,
+# PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS, PUSH_SERVER_METRICS_TOKEN.
+# PUSH_SERVER_SEALING_KEYS (comma separated) and PUSH_SERVER_VAPID_PRIVATE_KEY, together, replace keys_file.
+
+listen = "127.0.0.1:7788"
+# What relays and apps call.
+public_url = "https://push.example.com"
+# Push services write there when something is wrong: a mailto: or an https: address.
+contact = "mailto:you@example.com"
+
+# Create it with: nostr-push-server keygen --out keys.toml
+keys_file = "./keys.toml"
+
+# Set when a reverse proxy in front of the server adds X-Forwarded-For.
+trust_proxy_headers = false
+
+# Also takes endpoints in http and on private addresses, for a push service on your own network.
+# On a server open to others, it would let them reach that network.
+allow_private_endpoints = false
+
+# Serves /metrics to clients that send this bearer token. Without it, /metrics answers 404.
+# metrics_token = "at least 16 random characters"
+
+[limits]
+# Per address, or IPv6 /64 network.
+subscriptions_per_minute = 10
+# A device gets this many messages at once, then one every seconds_per_message. Beyond that, it is told once a
+# minute to read its relays.
+burst = 20
+seconds_per_message = 15
+# Messages being sent or waiting for another attempt, all devices together.
+max_pending = 10000
+# Requests at once to one push service.
+per_push_service = 100

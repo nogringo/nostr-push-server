@@ -1,0 +1,5 @@
+# Configuration of the Docker image. Set the rest with PUSH_SERVER_* variables.
+listen = "0.0.0.0:7788"
+public_url = ""
+contact = ""
+keys_file = "/keys/keys.toml"

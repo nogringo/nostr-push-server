@@ -1,0 +1,7 @@
+# Copy to /etc/nostr-push-server/config.toml.
+listen = "127.0.0.1:7788"
+public_url = "https://push.example.com"
+contact = "mailto:you@example.com"
+# systemd puts the keys there, see LoadCredential in nostr-push-server.service.
+keys_file = "/run/credentials/nostr-push-server.service/keys.toml"
+trust_proxy_headers = true

@@ -1,0 +1,30 @@
+# docker compose -f deploy/compose.yaml up -d
+# First create the keys: docker compose -f deploy/compose.yaml run --rm nostr-push-server keygen --out /keys/keys.toml
+services:
+  nostr-push-server:
+    image: ghcr.io/nogringo/nostr-push-server:latest
+    restart: unless-stopped
+    environment:
+      PUSH_SERVER_PUBLIC_URL: https://push.example.com
+      # Push services write there when something is wrong: a mailto: or an https: address.
+      PUSH_SERVER_CONTACT: mailto:you@example.com
+      PUSH_SERVER_TRUST_PROXY_HEADERS: "true"
+    volumes:
+      - keys:/keys
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUSH_DOMAIN: push.example.com
+      PUSH_UPSTREAM: nostr-push-server:7788
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+volumes:
+  keys:
+  caddy:

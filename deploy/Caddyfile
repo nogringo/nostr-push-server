@@ -1,0 +1,5 @@
+# TLS for the push server. Caddy sets X-Forwarded-For, so set trust_proxy_headers = true in its config.
+# Do not turn access logs on: the path of a callback is enough to send messages to a device.
+{$PUSH_DOMAIN:push.example.com} {
+	reverse_proxy {$PUSH_UPSTREAM:127.0.0.1:7788}
+}

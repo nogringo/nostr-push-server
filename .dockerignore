@@ -1,0 +1,5 @@
+.git
+target
+tests
+config.toml
+keys.toml

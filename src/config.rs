@@ -1,0 +1,316 @@
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, ensure};
+use base64::Engine;
+use base64::prelude::BASE64_URL_SAFE_NO_PAD;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+use crate::limits::Rate;
+use crate::webpush::Vapid;
+
+/// With `/n/` and the longest token, a callback stays under the 1024 characters a relay accepts in a tag.
+const MAX_PUBLIC_URL: usize = 150;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    /// What relays and apps call.
+    pub public_url: String,
+    /// `mailto:` or `https:`, for the operators of push services (RFC 8292).
+    pub contact: String,
+    #[serde(default)]
+    pub keys_file: Option<PathBuf>,
+    #[serde(default)]
+    pub trust_proxy_headers: bool,
+    /// Also takes endpoints in `http` and on private addresses.
+    #[serde(default)]
+    pub allow_private_endpoints: bool,
+    /// Bearer token for `/metrics`. Without one, `/metrics` is not served.
+    #[serde(default)]
+    pub metrics_token: Option<String>,
+    #[serde(default)]
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Per address, or IPv6 /64 network.
+    pub subscriptions_per_minute: u32,
+    /// Messages a device gets at once, then one every `seconds_per_message`.
+    pub burst: u32,
+    pub seconds_per_message: u32,
+    /// Messages being sent or waiting for another attempt.
+    pub max_pending: usize,
+    /// Requests at once to one push service.
+    pub per_push_service: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            subscriptions_per_minute: 10,
+            burst: 20,
+            seconds_per_message: 15,
+            max_pending: 10_000,
+            per_push_service: 100,
+        }
+    }
+}
+
+impl Limits {
+    pub fn message_rate(&self) -> Rate {
+        Rate {
+            capacity: self.burst,
+            refill: Duration::from_secs(self.seconds_per_message.into()),
+        }
+    }
+}
+
+/// The file `keygen` writes. Losing it makes every app subscribe again.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeysFile {
+    /// The first one seals the callbacks, all of them open.
+    pub sealing_keys: Vec<String>,
+    pub vapid_private_key: String,
+}
+
+impl KeysFile {
+    pub fn generate() -> anyhow::Result<Self> {
+        let random = || -> anyhow::Result<String> {
+            let mut key = [0; 32];
+            getrandom::fill(&mut key)?;
+            Ok(BASE64_URL_SAFE_NO_PAD.encode(key))
+        };
+        loop {
+            let keys = Self {
+                sealing_keys: vec![random()?],
+                vapid_private_key: random()?,
+            };
+            // nearly all 32 bytes are a P-256 key, not all
+            if keys.vapid("mailto:nobody@example.com").is_ok() {
+                return Ok(keys);
+            }
+        }
+    }
+
+    pub fn sealing_keys(&self) -> anyhow::Result<Vec<[u8; 32]>> {
+        ensure!(!self.sealing_keys.is_empty(), "no sealing key");
+        self.sealing_keys
+            .iter()
+            .map(|key| key_bytes(key).context("invalid sealing key"))
+            .collect()
+    }
+
+    pub fn vapid(&self, contact: &str) -> anyhow::Result<Vapid> {
+        Vapid::new(
+            &key_bytes(&self.vapid_private_key).context("invalid VAPID private key")?,
+            contact.into(),
+        )
+    }
+}
+
+fn key_bytes(text: &str) -> anyhow::Result<[u8; 32]> {
+    let bytes = BASE64_URL_SAFE_NO_PAD.decode(text.trim().trim_end_matches('='))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("a key has 32 bytes"))
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let mut config: Config =
+            toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+        config.apply_env()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn apply_env(&mut self) -> anyhow::Result<()> {
+        if let Ok(listen) = std::env::var("PUSH_SERVER_LISTEN") {
+            self.listen = listen.parse().context("invalid PUSH_SERVER_LISTEN")?;
+        }
+        if let Ok(url) = std::env::var("PUSH_SERVER_PUBLIC_URL") {
+            self.public_url = url;
+        }
+        if let Ok(contact) = std::env::var("PUSH_SERVER_CONTACT") {
+            self.contact = contact;
+        }
+        if let Ok(trust) = std::env::var("PUSH_SERVER_TRUST_PROXY_HEADERS") {
+            self.trust_proxy_headers = trust
+                .parse()
+                .context("PUSH_SERVER_TRUST_PROXY_HEADERS must be true or false")?;
+        }
+        if let Ok(allow) = std::env::var("PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS") {
+            self.allow_private_endpoints = allow
+                .parse()
+                .context("PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS must be true or false")?;
+        }
+        if let Ok(token) = std::env::var("PUSH_SERVER_METRICS_TOKEN") {
+            self.metrics_token = Some(token).filter(|t| !t.is_empty());
+        }
+        Ok(())
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        ensure!(
+            !self.public_url.trim().is_empty(),
+            "public_url is not set: put it in the config file or in PUSH_SERVER_PUBLIC_URL"
+        );
+        let url = Url::parse(&self.public_url)
+            .with_context(|| format!("invalid public_url: {}", self.public_url))?;
+        ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && self.allow_private_endpoints),
+            "public_url must be an https URL"
+        );
+        ensure!(
+            url.query().is_none() && url.fragment().is_none(),
+            "public_url has a query or a fragment"
+        );
+        ensure!(
+            self.public_url.len() <= MAX_PUBLIC_URL,
+            "public_url is over {MAX_PUBLIC_URL} characters"
+        );
+        ensure!(
+            self.contact.starts_with("mailto:") || self.contact.starts_with("https://"),
+            "contact must start with mailto: or https://. Set it in the config file or in PUSH_SERVER_CONTACT"
+        );
+        ensure!(
+            self.metrics_token.as_ref().is_none_or(|t| t.len() >= 16),
+            "metrics_token must have at least 16 characters"
+        );
+        let limits = &self.limits;
+        ensure!(
+            limits.subscriptions_per_minute > 0
+                && limits.burst > 0
+                && limits.seconds_per_message > 0
+                && limits.max_pending > 0
+                && limits.per_push_service > 0,
+            "a limit cannot be 0"
+        );
+        Ok(())
+    }
+
+    pub fn callback(&self, token: &str) -> String {
+        format!("{}/n/{token}", self.public_url.trim_end_matches('/'))
+    }
+
+    /// From the environment, or else from `keys_file`.
+    pub fn keys(&self) -> anyhow::Result<KeysFile> {
+        if let (Ok(sealing), Ok(vapid)) = (
+            std::env::var("PUSH_SERVER_SEALING_KEYS"),
+            std::env::var("PUSH_SERVER_VAPID_PRIVATE_KEY"),
+        ) {
+            let sealing_keys = sealing
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(String::from)
+                .collect();
+            return Ok(KeysFile {
+                sealing_keys,
+                vapid_private_key: vapid,
+            });
+        }
+        let path = self.keys_file.as_ref().context(
+            "no keys: set keys_file, or PUSH_SERVER_SEALING_KEYS and PUSH_SERVER_VAPID_PRIVATE_KEY",
+        )?;
+        warn_if_readable_by_others(path);
+        let text = std::fs::read_to_string(path).with_context(|| {
+            format!(
+                "cannot read {}: create it with the keygen command",
+                path.display()
+            )
+        })?;
+        // the error of toml would show the line, and the key in it
+        toml::from_str(&text).map_err(|_| anyhow::anyhow!("invalid {}", path.display()))
+    }
+}
+
+#[cfg(unix)]
+fn warn_if_readable_by_others(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.permissions().mode() & 0o077 != 0
+    {
+        tracing::warn!(
+            "{} is readable by other users, run chmod 600 on it",
+            path.display()
+        );
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_readable_by_others(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::token::MAX_TOKEN;
+
+    fn example() -> Config {
+        toml::from_str(include_str!("../config.example.toml")).unwrap()
+    }
+
+    #[test]
+    fn the_examples_are_valid() {
+        example().validate().unwrap();
+        let mut docker: Config = toml::from_str(include_str!("../deploy/docker.toml")).unwrap();
+        assert!(
+            docker.validate().is_err(),
+            "the image must not run without a public url"
+        );
+        docker.public_url = "https://push.example.com".into();
+        docker.contact = "mailto:me@example.com".into();
+        docker.validate().unwrap();
+        toml::from_str::<Config>(include_str!("../deploy/systemd.toml"))
+            .unwrap()
+            .validate()
+            .unwrap();
+    }
+
+    #[test]
+    fn refuses_what_would_not_work() {
+        let refuses = |change: fn(&mut Config)| {
+            let mut config = example();
+            change(&mut config);
+            config.validate().is_err()
+        };
+        assert!(refuses(|c| c.public_url = "http://push.example.com".into()));
+        assert!(refuses(
+            |c| c.public_url = "https://push.example.com/?a=1".into()
+        ));
+        assert!(refuses(
+            |c| c.public_url = format!("https://{}.example", "a".repeat(150))
+        ));
+        assert!(refuses(|c| c.contact = "me@example.com".into()));
+        assert!(refuses(|c| c.metrics_token = Some("short".into())));
+        assert!(refuses(|c| c.limits.burst = 0));
+        assert!(toml::from_str::<Config>("lisen = \"typo\"").is_err());
+    }
+
+    #[test]
+    fn the_longest_callback_fits_in_a_tag() {
+        let mut config = example();
+        config.public_url = format!("https://{}/", "a".repeat(MAX_PUBLIC_URL - 9));
+        config.validate().unwrap();
+        assert!(config.callback(&"t".repeat(MAX_TOKEN)).len() <= 1024);
+        config.public_url = "https://push.example.com/".into();
+        assert_eq!(config.callback("t"), "https://push.example.com/n/t");
+    }
+
+    #[test]
+    fn generated_keys_are_read_back() {
+        let text = toml::to_string(&KeysFile::generate().unwrap()).unwrap();
+        let keys: KeysFile = toml::from_str(&text).unwrap();
+        assert_eq!(keys.sealing_keys().unwrap().len(), 1);
+        keys.vapid("mailto:me@example.com").unwrap();
+    }
+}
