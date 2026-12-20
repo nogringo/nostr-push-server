@@ -20,7 +20,7 @@ use serde_json::value::RawValue;
 use tokio::net::TcpListener;
 
 use crate::config::{Config, KeysFile, Settings};
-use crate::delivery::{Answer, Delivery, Timings};
+use crate::delivery::{Answer, Delivery, Failing, Timings};
 use crate::http::AppState;
 use crate::limits::{AddressLimiter, Rate};
 use crate::message::Message;
@@ -100,6 +100,16 @@ impl PushServer {
             event,
         };
         self.state.delivery.push(to, id, message).await
+    }
+
+    /// The push services that fail now, for the operator.
+    pub fn failing(&self) -> Vec<Failing> {
+        self.state.delivery.failing()
+    }
+
+    /// Messages being sent or waiting for another attempt.
+    pub fn pending(&self) -> usize {
+        self.state.delivery.pending()
     }
 
     /// In the text format of Prometheus.

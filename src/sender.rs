@@ -26,8 +26,11 @@ pub enum Outcome {
     Sent,
     /// The push service no longer knows the device.
     Gone,
-    /// It may take the message later, at the soonest after the delay it gave.
-    Retry(Option<Duration>),
+    /// It may take the message later, at the soonest after the delay it gave. Without a status, it did not answer.
+    Retry {
+        status: Option<StatusCode>,
+        after: Option<Duration>,
+    },
     /// It will not take this message.
     Refused(StatusCode),
     /// No request can be made to this endpoint.
@@ -107,7 +110,10 @@ impl Sender {
         }
         match request.body(body).send().await {
             Ok(response) => outcome_of(response.status(), response.headers()),
-            Err(_) => Outcome::Retry(None),
+            Err(_) => Outcome::Retry {
+                status: None,
+                after: None,
+            },
         }
     }
 
@@ -157,7 +163,10 @@ fn outcome_of(status: StatusCode, headers: &HeaderMap) -> Outcome {
             let seconds = headers
                 .get(header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok()?.trim().parse().ok());
-            Outcome::Retry(seconds.map(Duration::from_secs))
+            Outcome::Retry {
+                status: Some(status),
+                after: seconds.map(Duration::from_secs),
+            }
         }
         s => Outcome::Refused(s),
     }
@@ -180,15 +189,14 @@ mod tests {
         assert_eq!(outcome(201, None), Outcome::Sent);
         assert_eq!(outcome(404, None), Outcome::Gone);
         assert_eq!(outcome(410, None), Outcome::Gone);
-        assert_eq!(
-            outcome(429, Some("30")),
-            Outcome::Retry(Some(Duration::from_secs(30)))
-        );
-        assert_eq!(
-            outcome(503, Some("Wed, 21 Oct 2026 07:28:00 GMT")),
-            Outcome::Retry(None)
-        );
-        assert_eq!(outcome(507, None), Outcome::Retry(None));
+        let retry = |status, after: Option<u64>| Outcome::Retry {
+            status: StatusCode::from_u16(status).ok(),
+            after: after.map(Duration::from_secs),
+        };
+        assert_eq!(outcome(429, Some("30")), retry(429, Some(30)));
+        let date = "Wed, 21 Oct 2026 07:28:00 GMT";
+        assert_eq!(outcome(503, Some(date)), retry(503, None));
+        assert_eq!(outcome(507, None), retry(507, None));
         assert_eq!(outcome(302, None), Outcome::Refused(StatusCode::FOUND));
         assert_eq!(outcome(403, None), Outcome::Refused(StatusCode::FORBIDDEN));
     }

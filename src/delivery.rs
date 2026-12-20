@@ -55,6 +55,19 @@ pub enum Answer {
     Overloaded,
 }
 
+/// A push service whose last requests all failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failing {
+    pub host: String,
+    /// In a row.
+    pub failures: u64,
+    /// Its answer, or none when it gave none.
+    pub status: Option<u16>,
+}
+
+/// Endpoints are chosen by apps: past this many, other push services that fail are not listed.
+const MAX_FAILING: usize = 1000;
+
 /// The endpoint, hashed: several callbacks of a device count together.
 type DeviceId = [u8; 32];
 
@@ -93,6 +106,7 @@ pub struct Delivery {
     max_pending: usize,
     pending: Arc<Semaphore>,
     devices: Mutex<HashMap<DeviceId, Device>>,
+    failing: Mutex<HashMap<String, Failing>>,
     pub metrics: Metrics,
 }
 
@@ -105,6 +119,7 @@ impl Delivery {
             max_pending,
             pending: Arc::new(Semaphore::new(max_pending)),
             devices: Mutex::default(),
+            failing: Mutex::default(),
             metrics: Metrics::default(),
         })
     }
@@ -115,6 +130,37 @@ impl Delivery {
 
     pub fn pending(&self) -> usize {
         self.max_pending - self.pending.available_permits()
+    }
+
+    /// The push services that fail, those that failed the most first.
+    pub fn failing(&self) -> Vec<Failing> {
+        let mut failing: Vec<_> = self.failing.lock().unwrap().values().cloned().collect();
+        failing.sort_by(|a, b| (b.failures, &a.host).cmp(&(a.failures, &b.host)));
+        failing
+    }
+
+    fn record(&self, to: &Subscription, outcome: Outcome) {
+        let host = host_of(to);
+        let mut failing = self.failing.lock().unwrap();
+        let status = match outcome {
+            Outcome::Sent | Outcome::Gone => {
+                failing.remove(&host);
+                return;
+            }
+            Outcome::Unusable => return,
+            Outcome::Refused(status) => Some(status),
+            Outcome::Retry { status, .. } => status,
+        };
+        if failing.len() >= MAX_FAILING && !failing.contains_key(&host) {
+            return;
+        }
+        let service = failing.entry(host.clone()).or_insert(Failing {
+            host,
+            failures: 0,
+            status: None,
+        });
+        service.failures += 1;
+        service.status = status.map(|status| status.as_u16());
     }
 
     pub fn is_gone(&self, to: &Subscription) -> bool {
@@ -231,7 +277,9 @@ impl Delivery {
         };
         let mut delays = self.timings.retry_after.iter();
         loop {
-            let asked = match self.sender.send(&to, &message).await {
+            let outcome = self.sender.send(&to, &message).await;
+            self.record(&to, outcome);
+            let asked = match outcome {
                 Outcome::Sent => {
                     self.metrics.sent.add();
                     if matches!(message, Message::Callback(_)) {
@@ -254,7 +302,7 @@ impl Delivery {
                     self.metrics.refused.add();
                     return tell(Answer::Later);
                 }
-                Outcome::Retry(asked) => asked.unwrap_or_default(),
+                Outcome::Retry { after, .. } => after.unwrap_or_default(),
             };
             self.metrics.retried.add();
             tell(Answer::Later);
@@ -366,6 +414,38 @@ mod tests {
         delivery.prune(now + Duration::from_secs(24 * 3600));
         assert!(!delivery.is_gone(&to));
         assert_eq!(delivery.tracked(), 0);
+    }
+
+    #[test]
+    fn lists_the_push_services_that_fail() {
+        let delivery = delivery();
+        let to = |endpoint: &str| Subscription {
+            endpoint: endpoint.into(),
+            p256dh: [4; 65],
+            auth: [0; 16],
+        };
+        let silent = Outcome::Retry {
+            status: None,
+            after: None,
+        };
+        delivery.record(&to("https://down.example/a"), silent);
+        delivery.record(&to("https://picky.example/a"), silent);
+        let refused = Outcome::Refused(reqwest::StatusCode::FORBIDDEN);
+        delivery.record(&to("https://picky.example/b"), refused);
+        let failing = |host: &str, failures, status| Failing {
+            host: host.into(),
+            failures,
+            status,
+        };
+        assert_eq!(
+            delivery.failing(),
+            [
+                failing("picky.example", 2, Some(403)),
+                failing("down.example", 1, None)
+            ]
+        );
+        delivery.record(&to("https://picky.example/c"), Outcome::Sent);
+        assert_eq!(delivery.failing(), [failing("down.example", 1, None)]);
     }
 
     #[test]
