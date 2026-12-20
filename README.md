@@ -77,6 +77,17 @@ cp config.example.toml config.toml   # set public_url and contact
 
 `check-config` checks the configuration and the keys without starting the server.
 
+### Inside another program
+
+The crate is also a library, for a relay or another server that wants to do push itself. `PushServer` is the server without a port:
+
+```toml
+[dependencies]
+nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.2.0" }
+```
+
+`PushServer::new` takes its settings and its keys. `router()` gives an axum router to nest where `public_url` says. A relay in the same program calls `token_of`, `is_valid` and `notify` in place of the HTTP requests of NIP-9a. [iolite-server](https://github.com/nogringo/iolite-server) uses it this way.
+
 ## Privacy
 
 - **The server learns**, while it handles a message: the endpoint of the device, the address and URL of the relay, and the event when the relay gives it. It writes none of it to disk or to its log. In memory it keeps, per device, a hash of the endpoint and the ids of the events of the last 5 minutes, then forgets them. The addresses of the apps that subscribe are in memory too, for the limit of subscriptions.

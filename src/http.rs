@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -18,12 +18,12 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use crate::config::Config;
+use crate::config::Settings;
 use crate::delivery::{Answer, Delivery};
 use crate::endpoint;
 use crate::limits::AddressLimiter;
 use crate::message::Message;
-use crate::token::{Sealer, Subscription};
+use crate::token::{MAX_ENDPOINT, Sealer, Subscription};
 
 const MAX_SUBSCRIPTION: usize = 4 * 1024;
 const MAX_NOTIFICATION: usize = 128 * 1024;
@@ -36,14 +36,22 @@ const BASE64: GeneralPurpose = GeneralPurpose::new(
     GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
 );
 
-pub struct AppState {
-    pub config: Config,
+pub(crate) struct AppState {
+    pub settings: Settings,
     pub sealer: Sealer,
     pub delivery: Arc<Delivery>,
     pub subscribers: AddressLimiter,
 }
 
-pub fn router(state: Arc<AppState>) -> Router {
+impl AppState {
+    /// The callback leads to a device.
+    pub fn is_valid(&self, token: &str) -> bool {
+        let to = self.sealer.open(token);
+        to.is_some_and(|to| !self.delivery.is_gone(&to))
+    }
+}
+
+pub(crate) fn router(state: Arc<AppState>) -> Router {
     let subscriptions = post(subscribe)
         .options(preflight)
         .layer(DefaultBodyLimit::max(MAX_SUBSCRIPTION));
@@ -87,7 +95,11 @@ struct SubscriptionRequest {
 
 impl SubscriptionRequest {
     fn check(self, allow_private: bool) -> anyhow::Result<Subscription> {
-        endpoint::parse(&self.endpoint, allow_private)?;
+        ensure!(
+            self.endpoint.len() <= MAX_ENDPOINT,
+            "the endpoint is over {MAX_ENDPOINT} bytes"
+        );
+        endpoint::parse(&self.endpoint, allow_private).context("the endpoint cannot be used")?;
         let p256dh = BASE64
             .decode(&self.p256dh)
             .ok()
@@ -115,7 +127,7 @@ async fn subscribe(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let client = client_addr(&headers, peer.ip(), state.config.trust_proxy_headers);
+    let client = client_addr(&headers, peer.ip(), state.settings.trust_proxy_headers);
     if !state.subscribers.allow(client, Instant::now()) {
         return (
             StatusCode::TOO_MANY_REQUESTS,
@@ -126,16 +138,16 @@ async fn subscribe(
     }
     let subscription = serde_json::from_slice::<SubscriptionRequest>(&body)
         .map_err(|_| anyhow::anyhow!("expected endpoint, p256dh and auth in JSON"))
-        .and_then(|request| request.check(state.config.allow_private_endpoints));
+        .and_then(|request| request.check(state.settings.allow_private_endpoints));
     let subscription = match subscription {
         Ok(subscription) => subscription,
-        Err(e) => return (StatusCode::BAD_REQUEST, CORS, e.to_string()).into_response(),
+        Err(e) => return (StatusCode::BAD_REQUEST, CORS, format!("{e:#}")).into_response(),
     };
     match state.sealer.seal(&subscription) {
         Ok(token)
             if state
                 .delivery
-                .confirm(subscription, state.config.callback(&token)) =>
+                .confirm(subscription, state.settings.callback(&token)) =>
         {
             (StatusCode::ACCEPTED, CORS).into_response()
         }
@@ -159,11 +171,7 @@ async fn challenge(
     Path(token): Path<String>,
     Query(query): Query<ChallengeQuery>,
 ) -> Response {
-    if !state
-        .sealer
-        .open(&token)
-        .is_some_and(|to| !state.delivery.is_gone(&to))
-    {
+    if !state.is_valid(&token) {
         return StatusCode::NOT_FOUND.into_response();
     }
     if query.challenge.is_empty() || query.challenge.len() > MAX_CHALLENGE {
@@ -235,7 +243,7 @@ async fn notify(
 }
 
 async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    let Some(token) = &state.config.metrics_token else {
+    let Some(token) = &state.settings.metrics_token else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let given = headers
@@ -256,7 +264,7 @@ async fn metrics(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Resp
 }
 
 /// Behind a trusted proxy, the right-most `X-Forwarded-For` entry is the one the proxy added.
-fn client_addr(headers: &HeaderMap, peer: IpAddr, trust_proxy_headers: bool) -> IpAddr {
+pub fn client_addr(headers: &HeaderMap, peer: IpAddr, trust_proxy_headers: bool) -> IpAddr {
     if !trust_proxy_headers {
         return peer;
     }

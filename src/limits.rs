@@ -84,7 +84,8 @@ impl AddressLimiter {
     }
 }
 
-fn network_of(ip: IpAddr) -> IpAddr {
+/// One client has all the addresses of an IPv6 /64 network.
+pub fn network_of(ip: IpAddr) -> IpAddr {
     match ip.to_canonical() {
         IpAddr::V6(ip) => IpAddr::V6((ip.to_bits() >> 64 << 64).into()),
         ip => ip,

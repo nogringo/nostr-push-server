@@ -345,6 +345,10 @@ async fn refuses_a_subscription_it_could_not_use() {
         device.subscription(),
         with("endpoint", "http://push.example.org/up"),
         with("endpoint", "https://127.0.0.1/up"),
+        with(
+            "endpoint",
+            &format!("https://push.example.org/{}", "a".repeat(512)),
+        ),
         with("p256dh", &"A".repeat(87)),
         with("p256dh", "abc"),
         with("auth", "abc"),

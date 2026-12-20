@@ -122,41 +122,25 @@ fn key_bytes(text: &str) -> anyhow::Result<[u8; 32]> {
         .map_err(|_| anyhow::anyhow!("a key has 32 bytes"))
 }
 
-impl Config {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        let mut config: Config =
-            toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
-        config.apply_env()?;
-        config.validate()?;
-        Ok(config)
+/// What [`PushServer`](crate::PushServer) needs to know, wherever it runs.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub public_url: String,
+    pub contact: String,
+    pub trust_proxy_headers: bool,
+    pub allow_private_endpoints: bool,
+    pub metrics_token: Option<String>,
+    pub limits: Limits,
+}
+
+impl Settings {
+    pub fn callback(&self, token: &str) -> String {
+        format!("{}{token}", self.callback_prefix())
     }
 
-    fn apply_env(&mut self) -> anyhow::Result<()> {
-        if let Ok(listen) = std::env::var("PUSH_SERVER_LISTEN") {
-            self.listen = listen.parse().context("invalid PUSH_SERVER_LISTEN")?;
-        }
-        if let Ok(url) = std::env::var("PUSH_SERVER_PUBLIC_URL") {
-            self.public_url = url;
-        }
-        if let Ok(contact) = std::env::var("PUSH_SERVER_CONTACT") {
-            self.contact = contact;
-        }
-        if let Ok(trust) = std::env::var("PUSH_SERVER_TRUST_PROXY_HEADERS") {
-            self.trust_proxy_headers = trust
-                .parse()
-                .context("PUSH_SERVER_TRUST_PROXY_HEADERS must be true or false")?;
-        }
-        if let Ok(allow) = std::env::var("PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS") {
-            self.allow_private_endpoints = allow
-                .parse()
-                .context("PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS must be true or false")?;
-        }
-        if let Ok(token) = std::env::var("PUSH_SERVER_METRICS_TOKEN") {
-            self.metrics_token = Some(token).filter(|t| !t.is_empty());
-        }
-        Ok(())
+    /// What every callback of this server starts with.
+    pub fn callback_prefix(&self) -> String {
+        format!("{}/n/", self.public_url.trim_end_matches('/'))
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -197,9 +181,58 @@ impl Config {
         );
         Ok(())
     }
+}
 
-    pub fn callback(&self, token: &str) -> String {
-        format!("{}/n/{token}", self.public_url.trim_end_matches('/'))
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        let mut config: Config =
+            toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?;
+        config.apply_env()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn apply_env(&mut self) -> anyhow::Result<()> {
+        if let Ok(listen) = std::env::var("PUSH_SERVER_LISTEN") {
+            self.listen = listen.parse().context("invalid PUSH_SERVER_LISTEN")?;
+        }
+        if let Ok(url) = std::env::var("PUSH_SERVER_PUBLIC_URL") {
+            self.public_url = url;
+        }
+        if let Ok(contact) = std::env::var("PUSH_SERVER_CONTACT") {
+            self.contact = contact;
+        }
+        if let Ok(trust) = std::env::var("PUSH_SERVER_TRUST_PROXY_HEADERS") {
+            self.trust_proxy_headers = trust
+                .parse()
+                .context("PUSH_SERVER_TRUST_PROXY_HEADERS must be true or false")?;
+        }
+        if let Ok(allow) = std::env::var("PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS") {
+            self.allow_private_endpoints = allow
+                .parse()
+                .context("PUSH_SERVER_ALLOW_PRIVATE_ENDPOINTS must be true or false")?;
+        }
+        if let Ok(token) = std::env::var("PUSH_SERVER_METRICS_TOKEN") {
+            self.metrics_token = Some(token).filter(|t| !t.is_empty());
+        }
+        Ok(())
+    }
+
+    pub fn settings(&self) -> Settings {
+        Settings {
+            public_url: self.public_url.clone(),
+            contact: self.contact.clone(),
+            trust_proxy_headers: self.trust_proxy_headers,
+            allow_private_endpoints: self.allow_private_endpoints,
+            metrics_token: self.metrics_token.clone(),
+            limits: self.limits.clone(),
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.settings().validate()
     }
 
     /// From the environment, or else from `keys_file`.
@@ -301,9 +334,12 @@ mod tests {
         let mut config = example();
         config.public_url = format!("https://{}/", "a".repeat(MAX_PUBLIC_URL - 9));
         config.validate().unwrap();
-        assert!(config.callback(&"t".repeat(MAX_TOKEN)).len() <= 1024);
+        assert!(config.settings().callback(&"t".repeat(MAX_TOKEN)).len() <= 1024);
         config.public_url = "https://push.example.com/".into();
-        assert_eq!(config.callback("t"), "https://push.example.com/n/t");
+        assert_eq!(
+            config.settings().callback("t"),
+            "https://push.example.com/n/t"
+        );
     }
 
     #[test]

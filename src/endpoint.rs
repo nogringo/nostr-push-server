@@ -1,4 +1,4 @@
-//! An endpoint is an address someone else chose: it must not lead into the operator's network.
+//! Addresses someone else chose: they must not lead into the operator's network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -6,29 +6,23 @@ use anyhow::{Context, bail, ensure};
 use reqwest::Url;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 
-use crate::token::MAX_ENDPOINT;
-
-/// Checks all of `endpoint` but where its host resolves to, which is [`PublicResolver`]'s work.
-pub fn parse(endpoint: &str, allow_private: bool) -> anyhow::Result<Url> {
-    ensure!(
-        endpoint.len() <= MAX_ENDPOINT,
-        "the endpoint is over {MAX_ENDPOINT} bytes"
-    );
-    let url = Url::parse(endpoint).context("the endpoint is not a URL")?;
+/// Checks all of `address` but where its host resolves to, which is [`PublicResolver`]'s work.
+pub fn parse(address: &str, allow_private: bool) -> anyhow::Result<Url> {
+    let url = Url::parse(address).context("not a URL")?;
     match url.scheme() {
         "https" => {}
         "http" if allow_private => {}
-        _ => bail!("the endpoint is not an https URL"),
+        _ => bail!("not an https URL"),
     }
     ensure!(
         url.username().is_empty() && url.password().is_none(),
-        "the endpoint has credentials"
+        "it has credentials"
     );
-    let host = url.host_str().context("the endpoint has no host")?;
+    let host = url.host_str().context("it has no host")?;
     if !allow_private {
         // An address needs no resolver, so none would check it.
         if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse() {
-            ensure!(is_public(ip), "the endpoint is not on a public address");
+            ensure!(is_public(ip), "not a public address");
         }
     }
     Ok(url)
@@ -153,7 +147,6 @@ mod tests {
             "ftp://ntfy.sh/up",
             "ntfy.sh/up",
             "",
-            &format!("https://ntfy.sh/{}", "a".repeat(MAX_ENDPOINT)),
         ] {
             assert!(parse(endpoint, false).is_err(), "{endpoint}");
         }
