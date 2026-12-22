@@ -109,12 +109,44 @@ fn push_of(message: &Message, short: bool) -> Push {
     }
 }
 
+/// A key, and the token last made with it.
+struct Environment {
+    key: ApnsKey,
+    authorization: Mutex<Option<(String, SystemTime)>>,
+}
+
+impl Environment {
+    fn new(key: ApnsKey) -> Self {
+        Self {
+            key,
+            authorization: Mutex::default(),
+        }
+    }
+
+    fn authorization(&self) -> String {
+        let now = SystemTime::now();
+        let mut authorization = self.authorization.lock().unwrap();
+        if let Some((header, expires)) = &*authorization
+            && now < *expires
+        {
+            return header.clone();
+        }
+        let made = self.key.authorize(now);
+        *authorization = Some(made.clone());
+        made.0
+    }
+
+    fn forget(&self) {
+        *self.authorization.lock().unwrap() = None;
+    }
+}
+
 pub struct ApnsSender {
     client: Client,
-    key: ApnsKey,
+    key: Environment,
+    sandbox_key: Option<Environment>,
     production: Url,
     sandbox: Url,
-    authorization: Mutex<Option<(String, SystemTime)>>,
 }
 
 impl ApnsSender {
@@ -134,11 +166,24 @@ impl ApnsSender {
         let base = |url: &str| Url::parse(&format!("{}/", url.trim_end_matches('/')));
         Ok(Self {
             client,
-            key,
+            key: Environment::new(key),
+            sandbox_key: None,
             production: base(production).context("invalid production_url of APNs")?,
             sandbox: base(sandbox).context("invalid sandbox_url of APNs")?,
-            authorization: Mutex::default(),
         })
+    }
+
+    /// For development builds, in place of the key given to `new`: Apple lets a key serve only one environment.
+    pub fn with_sandbox_key(mut self, key: ApnsKey) -> Self {
+        self.sandbox_key = Some(Environment::new(key));
+        self
+    }
+
+    fn signer_of(&self, to: &Apns) -> &Environment {
+        match &self.sandbox_key {
+            Some(key) if to.sandbox => key,
+            _ => &self.key,
+        }
     }
 
     /// The address requests for `to` go to, which names a push service in the lists of the operator.
@@ -179,7 +224,7 @@ impl ApnsSender {
         let mut request = self
             .client
             .post(url)
-            .header(header::AUTHORIZATION, self.authorization())
+            .header(header::AUTHORIZATION, self.signer_of(to).authorization())
             .header(header::CONTENT_TYPE, "application/json")
             .header("apns-topic", &to.topic)
             .header("apns-push-type", push_type)
@@ -204,25 +249,22 @@ impl ApnsSender {
             .map(|refusal| refusal.reason)
             .unwrap_or_default();
         if status == StatusCode::FORBIDDEN {
-            *self.authorization.lock().unwrap() = None;
-            if reason != "ExpiredProviderToken" {
-                tracing::error!("APNs refused the key of this server: {reason}");
+            let signer = self.signer_of(to);
+            signer.forget();
+            let environment = if to.sandbox { "sandbox" } else { "production" };
+            match reason.as_str() {
+                "ExpiredProviderToken" => {}
+                "BadEnvironmentKeyInToken" => tracing::error!(
+                    "APNs refused key {} in {environment}: it is made for the other environment",
+                    signer.key.key_id
+                ),
+                _ => tracing::error!(
+                    "APNs refused key {} in {environment}: {reason}",
+                    signer.key.key_id
+                ),
             }
         }
         outcome_of(status, &reason, &headers)
-    }
-
-    fn authorization(&self) -> String {
-        let now = SystemTime::now();
-        let mut authorization = self.authorization.lock().unwrap();
-        if let Some((header, expires)) = &*authorization
-            && now < *expires
-        {
-            return header.clone();
-        }
-        let made = self.key.authorize(now);
-        *authorization = Some(made.clone());
-        made.0
     }
 }
 

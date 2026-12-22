@@ -50,6 +50,11 @@ pub struct ApnsSettings {
     pub key_id: String,
     /// The `.p8` file Apple gives once, for the key `key_id`.
     pub key_file: PathBuf,
+    /// For development builds, when the key above serves only production.
+    #[serde(default)]
+    pub sandbox_key_id: Option<String>,
+    #[serde(default)]
+    pub sandbox_key_file: Option<PathBuf>,
     /// The bundle ids of the apps this server sends to.
     pub topics: Vec<String>,
     #[serde(default = "apple_production")]
@@ -69,11 +74,22 @@ fn apple_sandbox() -> String {
 
 impl ApnsSettings {
     pub fn key(&self) -> anyhow::Result<ApnsKey> {
-        warn_if_readable_by_others(&self.key_file);
-        let pem = std::fs::read_to_string(&self.key_file)
-            .with_context(|| format!("cannot read {}", self.key_file.display()))?;
-        ApnsKey::from_pem(&self.team_id, &self.key_id, &pem)
-            .with_context(|| format!("invalid {}", self.key_file.display()))
+        self.read_key(&self.key_id, &self.key_file)
+    }
+
+    pub fn sandbox_key(&self) -> anyhow::Result<Option<ApnsKey>> {
+        match (&self.sandbox_key_id, &self.sandbox_key_file) {
+            (Some(id), Some(file)) => self.read_key(id, file).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    fn read_key(&self, key_id: &str, file: &Path) -> anyhow::Result<ApnsKey> {
+        warn_if_readable_by_others(file);
+        let pem = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read {}", file.display()))?;
+        ApnsKey::from_pem(&self.team_id, key_id, &pem)
+            .with_context(|| format!("invalid {}", file.display()))
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
@@ -85,6 +101,14 @@ impl ApnsSettings {
         ensure!(
             is_id(&self.key_id),
             "apns.key_id is not the 10 characters of a key"
+        );
+        ensure!(
+            self.sandbox_key_id.is_some() == self.sandbox_key_file.is_some(),
+            "apns.sandbox_key_id and apns.sandbox_key_file go together"
+        );
+        ensure!(
+            self.sandbox_key_id.as_deref().is_none_or(is_id),
+            "apns.sandbox_key_id is not the 10 characters of a key"
         );
         ensure!(!self.topics.is_empty(), "apns.topics names no app");
         ensure!(
@@ -409,6 +433,8 @@ mod tests {
             team_id: "ABCDE12345".into(),
             key_id: "KEY1234567".into(),
             key_file: "apns.p8".into(),
+            sandbox_key_id: None,
+            sandbox_key_file: None,
             topics: vec!["com.example.app".into()],
             production_url: apple_production(),
             sandbox_url: apple_sandbox(),
@@ -423,6 +449,11 @@ mod tests {
         assert!(refuses(|a| a.key_id = "KEY-234567".into()));
         assert!(refuses(|a| a.topics.clear()));
         assert!(refuses(|a| a.topics = vec![String::new()]));
+        assert!(refuses(|a| a.sandbox_key_id = Some("KEY7654321".into())));
+        assert!(refuses(|a| {
+            a.sandbox_key_id = Some("KEY-654321".into());
+            a.sandbox_key_file = Some("sandbox.p8".into());
+        }));
 
         let config: Config = toml::from_str(&format!(
             "{}\n[apns]\nteam_id = \"ABCDE12345\"\nkey_id = \"KEY1234567\"\nkey_file = \"apns.p8\"\ntopics = [\"com.example.app\"]\n",

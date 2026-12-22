@@ -42,7 +42,7 @@ When the endpoint changes, ask for a new callback and replace your subscriptions
 
 ### On an Apple device
 
-Apple delivers only what the holder of the key of an app sends, so this works for the apps whose key the operator put in the `[apns]` section of the configuration. `GET /v1/info` lists their bundle ids under `apns`.
+Apple delivers only what the holder of the key of an app sends, so this works for the apps whose key the operator put in the `[apns]` section of the configuration. `GET /v1/info` lists their bundle ids under `apns`. A key that Apple made for one environment only refuses the other one (`BadEnvironmentKeyInToken`): give then the key of development builds as `sandbox_key_id` and `sandbox_key_file`.
 
 1. **Ask for a callback** with the device token of the app, in hex, its bundle id, and whether it is a development build, which Apple reaches from its sandbox:
 
@@ -101,7 +101,7 @@ The crate is also a library, for a relay or another server that wants to do push
 
 ```toml
 [dependencies]
-nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.4.0" }
+nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.4.1" }
 ```
 
 `PushServer::new` takes its settings and its keys. `router()` gives an axum router to nest where `public_url` says. A relay in the same program calls `token_of`, `is_valid` and `notify` in place of the HTTP requests of NIP-9a. [iolite-server](https://github.com/nogringo/iolite-server) uses it this way.

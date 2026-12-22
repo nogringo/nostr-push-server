@@ -96,6 +96,8 @@ impl Device {
             team_id: "ABCDE12345".into(),
             key_id: "KEY1234567".into(),
             key_file,
+            sandbox_key_id: None,
+            sandbox_key_file: None,
             topics: vec![TOPIC.into()],
             production_url: format!("{}/production/", self.url),
             sandbox_url: format!("{}/sandbox/", self.url),
@@ -172,6 +174,52 @@ async fn the_callback_comes_to_the_app_alone() {
         .await
         .unwrap();
     assert_eq!(info.json::<Value>().await.unwrap()["apns"], json!([TOPIC]));
+}
+
+/// The id of the key that signed the token of a request.
+fn key_of(request: &Request) -> String {
+    use base64::Engine;
+    let token = request.headers["authorization"].to_str().unwrap();
+    let header = token
+        .strip_prefix("bearer ")
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    let header = base64::prelude::BASE64_URL_SAFE_NO_PAD
+        .decode(header)
+        .unwrap();
+    serde_json::from_slice::<Value>(&header).unwrap()["kid"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
+#[tokio::test]
+async fn development_builds_get_the_sandbox_key_when_there_is_one() {
+    let mut device = Device::start().await;
+    let mut config = device.config();
+    let server = Server::start(config.clone()).await;
+    server.subscribe(&subscription(true)).await;
+    assert_eq!(key_of(&device.next().await), "KEY1234567");
+    drop(server);
+
+    let apns = config.apns.as_mut().unwrap();
+    apns.sandbox_key_id = Some("KEY7654321".into());
+    apns.sandbox_key_file = Some(apns.key_file.clone());
+    let server = Server::start(config).await;
+    server.subscribe(&subscription(true)).await;
+    let sandbox = device.next().await;
+    assert_eq!(
+        (sandbox.service.as_str(), key_of(&sandbox).as_str()),
+        ("sandbox", "KEY7654321")
+    );
+    server.subscribe(&subscription(false)).await;
+    let production = device.next().await;
+    assert_eq!(
+        (production.service.as_str(), key_of(&production).as_str()),
+        ("production", "KEY1234567")
+    );
 }
 
 #[tokio::test]

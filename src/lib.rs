@@ -46,12 +46,16 @@ impl PushServer {
             .apns
             .as_ref()
             .map(|apns| {
-                ApnsSender::new(
+                let sender = ApnsSender::new(
                     apns.key()?,
                     &apns.production_url,
                     &apns.sandbox_url,
                     timings.attempt_timeout,
-                )
+                )?;
+                anyhow::Ok(match apns.sandbox_key()? {
+                    Some(key) => sender.with_sandbox_key(key),
+                    None => sender,
+                })
             })
             .transpose()?;
         let sender = Sender::new(

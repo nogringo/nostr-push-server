@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
             keys.sealing_keys()?;
             if let Some(apns) = &config.apns {
                 apns.key()?;
+                apns.sandbox_key()?;
             }
             println!(
                 "configuration ok, VAPID public key {}",
