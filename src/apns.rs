@@ -251,7 +251,7 @@ impl ApnsSender {
             .map(|refusal| refusal.reason)
             .unwrap_or_default();
         tracing::debug!(
-            "APNs answered {status} {reason} to a {push_type} push in {environment}, apns-id {}",
+            "APNs answered {status} {reason} to the {push_type} push in {environment}, apns-id {}",
             headers
                 .get("apns-id")
                 .and_then(|id| id.to_str().ok())
