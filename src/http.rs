@@ -185,7 +185,9 @@ fn check_web_push(
     }
 }
 
-/// The callback goes to the device and is not in the answer: only who reads the messages of an endpoint gets one.
+/// For Web Push, the callback goes to the device and is not in the answer: only who reads the messages of an endpoint
+/// gets one. An Apple device gets it in the answer: its pushes only ever go to Apple, and iOS may hold a background
+/// notification for long, or drop it.
 async fn subscribe(
     State(state): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -211,6 +213,16 @@ async fn subscribe(
         Err(e) => return (StatusCode::BAD_REQUEST, CORS, format!("{e:#}")).into_response(),
     };
     match state.sealer.seal(&subscription) {
+        Ok(token) if matches!(subscription, Subscription::Apns(_)) => {
+            state.delivery.metrics.subscriptions.add();
+            let callback = state.settings.callback(&token);
+            (
+                StatusCode::OK,
+                CORS,
+                axum::Json(json!({ "callback": callback })),
+            )
+                .into_response()
+        }
         Ok(token)
             if state
                 .delivery

@@ -129,37 +129,35 @@ fn subscription(sandbox: bool) -> Value {
     json!({ "apns": TOKEN, "topic": TOPIC, "sandbox": sandbox })
 }
 
-async fn callback_of(server: &Server, device: &mut Device, sandbox: bool) -> String {
-    assert_eq!(
-        server.subscribe(&subscription(sandbox)).await,
-        StatusCode::ACCEPTED
-    );
-    let request = device.next().await;
-    server.local(request.body["callback"].as_str().unwrap())
+/// The callback an Apple device gets in the answer, as the server reaches it here.
+async fn callback_of(server: &Server, sandbox: bool) -> String {
+    let answer = server
+        .http
+        .post(format!("{}/v1/subscriptions", server.url))
+        .json(&subscription(sandbox))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let body: Value = answer.json().await.unwrap();
+    let callback = body["callback"].as_str().unwrap();
+    assert!(callback.starts_with("https://push.example.com/n/"));
+    server.local(callback)
 }
 
 #[tokio::test]
-async fn the_callback_comes_to_the_app_alone() {
+async fn an_apple_device_gets_its_callback_in_the_answer() {
     let mut device = Device::start().await;
     let server = Server::start(device.config()).await;
-    assert_eq!(
-        server.subscribe(&subscription(false)).await,
-        StatusCode::ACCEPTED
-    );
+    let callback = callback_of(&server, false).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(device.received.try_recv().is_err(), "nothing went to Apple");
 
+    assert_eq!(server.notify(&callback, &wrap(1, 10)).await, StatusCode::OK);
     let request = device.next().await;
     assert_eq!(request.service, "production");
     assert_eq!(request.token, TOKEN);
-    assert_eq!(request.body["aps"], json!({ "content-available": 1 }));
-    assert!(
-        request.body["callback"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://push.example.com/n/")
-    );
     assert_eq!(request.headers["apns-topic"], TOPIC);
-    assert_eq!(request.headers["apns-push-type"], "background");
-    assert_eq!(request.headers["apns-priority"], "5");
     assert!(
         request.headers["authorization"]
             .to_str()
@@ -200,7 +198,8 @@ async fn development_builds_get_the_sandbox_key_when_there_is_one() {
     let mut device = Device::start().await;
     let mut config = device.config();
     let server = Server::start(config.clone()).await;
-    server.subscribe(&subscription(true)).await;
+    let callback = callback_of(&server, true).await;
+    server.notify(&callback, &wrap(1, 10)).await;
     assert_eq!(key_of(&device.next().await), "KEY1234567");
     drop(server);
 
@@ -208,13 +207,15 @@ async fn development_builds_get_the_sandbox_key_when_there_is_one() {
     apns.sandbox_key_id = Some("KEY7654321".into());
     apns.sandbox_key_file = Some(apns.key_file.clone());
     let server = Server::start(config).await;
-    server.subscribe(&subscription(true)).await;
+    let callback = callback_of(&server, true).await;
+    server.notify(&callback, &wrap(2, 10)).await;
     let sandbox = device.next().await;
     assert_eq!(
         (sandbox.service.as_str(), key_of(&sandbox).as_str()),
         ("sandbox", "KEY7654321")
     );
-    server.subscribe(&subscription(false)).await;
+    let callback = callback_of(&server, false).await;
+    server.notify(&callback, &wrap(3, 10)).await;
     let production = device.next().await;
     assert_eq!(
         (production.service.as_str(), key_of(&production).as_str()),
@@ -226,7 +227,7 @@ async fn development_builds_get_the_sandbox_key_when_there_is_one() {
 async fn an_event_comes_as_an_alert_the_app_replaces() {
     let mut device = Device::start().await;
     let server = Server::start(device.config()).await;
-    let callback = callback_of(&server, &mut device, true).await;
+    let callback = callback_of(&server, true).await;
 
     let body = wrap(1, 1000);
     assert_eq!(server.notify(&callback, &body).await, StatusCode::OK);
@@ -262,7 +263,7 @@ async fn a_sync_replaces_the_one_before() {
     let mut config = device.config();
     config.limits.burst = 1;
     let server = Server::start(config).await;
-    let callback = callback_of(&server, &mut device, false).await;
+    let callback = callback_of(&server, false).await;
     server.notify(&callback, &wrap(1, 10)).await;
     server.notify(&callback, &wrap(2, 10)).await;
     device.next().await;
@@ -274,9 +275,9 @@ async fn a_sync_replaces_the_one_before() {
 #[tokio::test]
 async fn an_app_that_left_answers_404() {
     for (status, reason) in [(410, "Unregistered"), (400, "BadDeviceToken")] {
-        let mut device = Device::start().await;
+        let device = Device::start().await;
         let server = Server::start(device.config()).await;
-        let callback = callback_of(&server, &mut device, false).await;
+        let callback = callback_of(&server, false).await;
         device.answer_next(status, reason);
         assert_eq!(
             server.notify(&callback, &wrap(1, 10)).await,
@@ -296,7 +297,7 @@ async fn an_app_that_left_answers_404() {
 async fn tries_again_with_a_new_token_when_apple_says_it_expired() {
     let mut device = Device::start().await;
     let server = Server::start(device.config()).await;
-    let callback = callback_of(&server, &mut device, false).await;
+    let callback = callback_of(&server, false).await;
     device.answer_next(403, "ExpiredProviderToken");
     assert_eq!(
         server.notify(&callback, &wrap(1, 10)).await,

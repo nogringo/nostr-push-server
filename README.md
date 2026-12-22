@@ -53,7 +53,7 @@ Apple delivers only what the holder of the key of an app sends, so this works fo
    {"apns": "<device token>", "topic": "<bundle id>", "sandbox": false}
    ```
 
-2. **The callback comes as a background notification**, `{"aps": {"content-available": 1}, "callback": "<url>"}`, which iOS gives to an app that runs. Ask for it while the app is in front.
+2. **The callback comes in the answer**, `200` with `{"callback": "<url>"}`. Unlike Web Push, it does not go through the device: a device token only ever leads to Apple, and iOS may hold a background notification for long, or drop it.
 3. **The other messages come as alerts**, with the keys of the table above next to `aps`. The alert names a localization key, `NOSTR_EVENT` or `NOSTR_SYNC`, so the app gives the text the user sees in its `Localizable.strings`. It carries `mutable-content`: a notification service extension of the app reads the event and replaces the text, or shows that one when it cannot. A sync replaces the one before (`apns-collapse-id`).
 
 An app that was removed, or a token Apple refuses, gets the relays the same `404` as a device gone from Web Push. The old ones go away on their own: the push service no longer knows the device, the server answers `404`, and NIP-9a relays delete the subscription.
@@ -101,7 +101,7 @@ The crate is also a library, for a relay or another server that wants to do push
 
 ```toml
 [dependencies]
-nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.4.2" }
+nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.5.0" }
 ```
 
 `PushServer::new` takes its settings and its keys. `router()` gives an axum router to nest where `public_url` says. A relay in the same program calls `token_of`, `is_valid` and `notify` in place of the HTTP requests of NIP-9a. [iolite-server](https://github.com/nogringo/iolite-server) uses it this way.
