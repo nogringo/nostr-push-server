@@ -50,7 +50,7 @@ When the endpoint changes, ask for a new callback and replace your subscriptions
 | `404` | The callback is not valid, or the device is gone. Delete the subscription. |
 | `503` | Too many messages wait on this server. |
 
-The server answers within 5 seconds. `GET` with `?challenge=` echoes the challenge, as NIP-9a asks.
+The server answers within 5 seconds. `GET` with `?challenge=` echoes the challenge, as NIP-9a asks. Apps can use it too, from a web page included, to check that their callback is still valid.
 
 ## Running your own
 

@@ -47,12 +47,21 @@ async fn the_callback_comes_by_push_and_answers_challenges() {
             .starts_with("text/plain")
     );
     assert_eq!(challenge.headers()["cache-control"], "no-store");
+    assert_eq!(challenge.headers()["access-control-allow-origin"], "*");
     assert_eq!(challenge.text().await.unwrap(), "a1+b2");
 
-    let status = |url: String| async { server.http.get(url).send().await.unwrap().status() };
+    let status = |url: String| async {
+        let answer = server.http.get(url).send().await.unwrap();
+        assert_eq!(answer.headers()["access-control-allow-origin"], "*");
+        answer.status()
+    };
     assert_eq!(status(callback.clone()).await, StatusCode::BAD_REQUEST);
     assert_eq!(
         status(format!("{callback}?challenge={}", "a".repeat(257))).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status(format!("{callback}?challenge=a&challenge=b")).await,
         StatusCode::BAD_REQUEST
     );
     assert_eq!(

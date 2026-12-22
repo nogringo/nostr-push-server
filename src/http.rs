@@ -7,6 +7,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::map_response;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
@@ -56,6 +57,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .options(preflight)
         .layer(DefaultBodyLimit::max(MAX_SUBSCRIPTION));
     let notifications = get(challenge)
+        .layer(map_response(allow_any_origin))
         .post(notify)
         .layer(DefaultBodyLimit::max(MAX_NOTIFICATION));
     Router::new()
@@ -67,7 +69,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// Web apps subscribe too.
+/// Web apps subscribe and check their callback too.
 const CORS: [(header::HeaderName, &str); 3] = [
     (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
     (header::ACCESS_CONTROL_ALLOW_HEADERS, "content-type"),
@@ -76,6 +78,10 @@ const CORS: [(header::HeaderName, &str); 3] = [
 
 async fn preflight() -> Response {
     (StatusCode::NO_CONTENT, CORS).into_response()
+}
+
+async fn allow_any_origin(answer: Response) -> Response {
+    (CORS, answer).into_response()
 }
 
 async fn info(State(state): State<Arc<AppState>>) -> Response {
