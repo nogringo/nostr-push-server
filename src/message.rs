@@ -28,14 +28,19 @@ enum Payload<'a> {
 }
 
 impl Message {
-    /// Without the event when it would not fit.
+    /// Without the event when it would not fit in a Web Push message.
     pub fn payload(&self) -> Vec<u8> {
+        self.payload_up_to(MAX_PLAINTEXT)
+    }
+
+    /// Without the event when it would make more than `max` bytes.
+    pub fn payload_up_to(&self, max: usize) -> Vec<u8> {
         match self {
             Self::Event {
                 event: Some(event), ..
             } => {
                 let whole = encode(&Payload::Event { event });
-                if whole.len() <= MAX_PLAINTEXT {
+                if whole.len() <= max {
                     whole
                 } else {
                     self.short_payload()

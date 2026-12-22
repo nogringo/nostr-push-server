@@ -8,7 +8,9 @@ use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+use crate::apns::ApnsKey;
 use crate::limits::Rate;
+use crate::token::MAX_TOPIC;
 use crate::webpush::Vapid;
 
 /// With `/n/` and the longest token, a callback stays under the 1024 characters a relay accepts in a tag.
@@ -34,6 +36,68 @@ pub struct Config {
     pub metrics_token: Option<String>,
     #[serde(default)]
     pub limits: Limits,
+    /// Apple devices, for the apps whose key the operator holds.
+    #[serde(default)]
+    pub apns: Option<ApnsSettings>,
+}
+
+/// Apple delivers only what the holder of the key of an app sends to it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApnsSettings {
+    /// The 10 characters Apple names the team by.
+    pub team_id: String,
+    pub key_id: String,
+    /// The `.p8` file Apple gives once, for the key `key_id`.
+    pub key_file: PathBuf,
+    /// The bundle ids of the apps this server sends to.
+    pub topics: Vec<String>,
+    #[serde(default = "apple_production")]
+    pub production_url: String,
+    /// Where development builds get their notifications.
+    #[serde(default = "apple_sandbox")]
+    pub sandbox_url: String,
+}
+
+fn apple_production() -> String {
+    "https://api.push.apple.com".into()
+}
+
+fn apple_sandbox() -> String {
+    "https://api.sandbox.push.apple.com".into()
+}
+
+impl ApnsSettings {
+    pub fn key(&self) -> anyhow::Result<ApnsKey> {
+        warn_if_readable_by_others(&self.key_file);
+        let pem = std::fs::read_to_string(&self.key_file)
+            .with_context(|| format!("cannot read {}", self.key_file.display()))?;
+        ApnsKey::from_pem(&self.team_id, &self.key_id, &pem)
+            .with_context(|| format!("invalid {}", self.key_file.display()))
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let is_id = |id: &str| id.len() == 10 && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        ensure!(
+            is_id(&self.team_id),
+            "apns.team_id is not the 10 characters of a team"
+        );
+        ensure!(
+            is_id(&self.key_id),
+            "apns.key_id is not the 10 characters of a key"
+        );
+        ensure!(!self.topics.is_empty(), "apns.topics names no app");
+        ensure!(
+            self.topics
+                .iter()
+                .all(|topic| !topic.is_empty() && topic.len() <= MAX_TOPIC),
+            "a topic of apns.topics is empty or over {MAX_TOPIC} bytes"
+        );
+        for url in [&self.production_url, &self.sandbox_url] {
+            Url::parse(url).with_context(|| format!("invalid APNs address: {url}"))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,6 +195,7 @@ pub struct Settings {
     pub allow_private_endpoints: bool,
     pub metrics_token: Option<String>,
     pub limits: Limits,
+    pub apns: Option<ApnsSettings>,
 }
 
 impl Settings {
@@ -179,7 +244,15 @@ impl Settings {
                 && limits.per_push_service > 0,
             "a limit cannot be 0"
         );
+        if let Some(apns) = &self.apns {
+            apns.validate()?;
+        }
         Ok(())
+    }
+
+    /// The bundle ids of the apps this server reaches through Apple.
+    pub fn apns_topics(&self) -> &[String] {
+        self.apns.as_ref().map_or(&[], |apns| &apns.topics)
     }
 }
 
@@ -228,6 +301,7 @@ impl Config {
             allow_private_endpoints: self.allow_private_endpoints,
             metrics_token: self.metrics_token.clone(),
             limits: self.limits.clone(),
+            apns: self.apns.clone(),
         }
     }
 
@@ -327,6 +401,41 @@ mod tests {
         assert!(refuses(|c| c.metrics_token = Some("short".into())));
         assert!(refuses(|c| c.limits.burst = 0));
         assert!(toml::from_str::<Config>("lisen = \"typo\"").is_err());
+    }
+
+    #[test]
+    fn checks_what_apple_needs() {
+        let apns = || ApnsSettings {
+            team_id: "ABCDE12345".into(),
+            key_id: "KEY1234567".into(),
+            key_file: "apns.p8".into(),
+            topics: vec!["com.example.app".into()],
+            production_url: apple_production(),
+            sandbox_url: apple_sandbox(),
+        };
+        apns().validate().unwrap();
+        let refuses = |change: fn(&mut ApnsSettings)| {
+            let mut apns = apns();
+            change(&mut apns);
+            apns.validate().is_err()
+        };
+        assert!(refuses(|a| a.team_id = "ABCDE".into()));
+        assert!(refuses(|a| a.key_id = "KEY-234567".into()));
+        assert!(refuses(|a| a.topics.clear()));
+        assert!(refuses(|a| a.topics = vec![String::new()]));
+
+        let config: Config = toml::from_str(&format!(
+            "{}\n[apns]\nteam_id = \"ABCDE12345\"\nkey_id = \"KEY1234567\"\nkey_file = \"apns.p8\"\ntopics = [\"com.example.app\"]\n",
+            include_str!("../config.example.toml")
+        ))
+        .unwrap();
+        let settings = config.settings();
+        assert_eq!(settings.apns_topics(), ["com.example.app"]);
+        assert_eq!(
+            settings.apns.unwrap().production_url,
+            "https://api.push.apple.com"
+        );
+        assert!(example().settings().apns_topics().is_empty());
     }
 
     #[test]

@@ -358,14 +358,21 @@ impl Delivery {
 }
 
 fn id_of(to: &Subscription) -> DeviceId {
-    Sha256::digest(to.endpoint.as_bytes()).into()
+    match to {
+        Subscription::WebPush(to) => Sha256::digest(to.endpoint.as_bytes()).into(),
+        Subscription::Apns(to) => Sha256::digest([b"apns:".as_slice(), &to.token].concat()).into(),
+    }
 }
 
 fn host_of(to: &Subscription) -> String {
-    reqwest::Url::parse(&to.endpoint)
-        .ok()
-        .and_then(|url| url.host_str().map(String::from))
-        .unwrap_or_default()
+    match to {
+        Subscription::WebPush(to) => reqwest::Url::parse(&to.endpoint)
+            .ok()
+            .and_then(|url| url.host_str().map(String::from))
+            .unwrap_or_default(),
+        Subscription::Apns(to) if to.sandbox => "api.sandbox.push.apple.com".into(),
+        Subscription::Apns(_) => "api.push.apple.com".into(),
+    }
 }
 
 #[cfg(test)]
@@ -374,6 +381,7 @@ mod tests {
     use p256::elliptic_curve::Generate;
 
     use super::*;
+    use crate::token::WebPush;
     use crate::webpush::Vapid;
 
     fn delivery() -> Arc<Delivery> {
@@ -382,7 +390,7 @@ mod tests {
             "mailto:me@example.com".into(),
         )
         .unwrap();
-        let sender = Sender::new(vapid, false, 100, Duration::from_secs(1)).unwrap();
+        let sender = Sender::new(vapid, false, 100, Duration::from_secs(1), None).unwrap();
         let rate = Rate {
             capacity: 20,
             refill: Duration::from_secs(15),
@@ -393,11 +401,11 @@ mod tests {
     #[test]
     fn forgets_a_device_once_nothing_is_left_to_remember() {
         let delivery = delivery();
-        let to = Subscription {
+        let to = Subscription::WebPush(WebPush {
             endpoint: "https://push.example/a".into(),
             p256dh: [4; 65],
             auth: [0; 16],
-        };
+        });
         let now = Instant::now();
         delivery.with_device(&to, now, |device| {
             device.bucket.take(delivery.rate, now);
@@ -419,10 +427,12 @@ mod tests {
     #[test]
     fn lists_the_push_services_that_fail() {
         let delivery = delivery();
-        let to = |endpoint: &str| Subscription {
-            endpoint: endpoint.into(),
-            p256dh: [4; 65],
-            auth: [0; 16],
+        let to = |endpoint: &str| {
+            Subscription::WebPush(WebPush {
+                endpoint: endpoint.into(),
+                p256dh: [4; 65],
+                auth: [0; 16],
+            })
         };
         let silent = Outcome::Retry {
             status: None,

@@ -8,9 +8,10 @@ use reqwest::header::{self, HeaderMap};
 use reqwest::{Client, StatusCode, Url, redirect};
 use tokio::sync::Semaphore;
 
+use crate::apns::ApnsSender;
 use crate::endpoint::{self, PublicResolver};
 use crate::message::Message;
-use crate::token::Subscription;
+use crate::token::{Subscription, WebPush};
 use crate::webpush::{self, Vapid};
 
 const FOUR_WEEKS_SECS: u32 = 2_419_200;
@@ -44,6 +45,7 @@ pub struct Sender {
     per_service: usize,
     services: Mutex<HashMap<String, Arc<Semaphore>>>,
     authorizations: Mutex<HashMap<String, (String, SystemTime)>>,
+    apns: Option<ApnsSender>,
 }
 
 impl Sender {
@@ -52,6 +54,7 @@ impl Sender {
         allow_private: bool,
         per_service: usize,
         timeout: Duration,
+        apns: Option<ApnsSender>,
     ) -> anyhow::Result<Self> {
         let client = Client::builder()
             .user_agent(concat!("nostr-push-server/", env!("CARGO_PKG_VERSION")))
@@ -67,10 +70,26 @@ impl Sender {
             per_service,
             services: Mutex::default(),
             authorizations: Mutex::default(),
+            apns,
         })
     }
 
     pub async fn send(&self, to: &Subscription, message: &Message) -> Outcome {
+        match to {
+            Subscription::WebPush(to) => self.send_web_push(to, message).await,
+            Subscription::Apns(to) => {
+                // a server that no longer has the key
+                let Some(apns) = &self.apns else {
+                    return Outcome::Unusable;
+                };
+                let service = self.service(apns.service_of(to));
+                let _turn = service.acquire().await.expect("never closed");
+                apns.send(to, message).await
+            }
+        }
+    }
+
+    async fn send_web_push(&self, to: &WebPush, message: &Message) -> Outcome {
         let Ok(url) = endpoint::parse(&to.endpoint, self.allow_private) else {
             return Outcome::Unusable;
         };
@@ -90,7 +109,7 @@ impl Sender {
     async fn request(
         &self,
         url: &Url,
-        to: &Subscription,
+        to: &WebPush,
         payload: &[u8],
         topic: Option<&str>,
     ) -> Outcome {

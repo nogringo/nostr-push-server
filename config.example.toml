@@ -33,3 +33,13 @@ seconds_per_message = 15
 max_pending = 10000
 # Requests at once to one push service.
 per_push_service = 100
+
+# Apple devices. Apple delivers only what the holder of the key of an app sends, so this is for apps whose key you
+# hold. Make the key in your Apple developer account, under Keys, with Apple Push Notifications service.
+# [apns]
+# team_id = "ABCDE12345"
+# key_id = "KEY1234567"
+# The .p8 file Apple gives once. Keep it as private as keys_file.
+# key_file = "./apns.p8"
+# The bundle ids of the apps.
+# topics = ["com.example.app"]

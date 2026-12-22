@@ -1,3 +1,4 @@
+pub mod apns;
 pub mod config;
 pub mod delivery;
 pub mod endpoint;
@@ -19,6 +20,7 @@ use axum::Router;
 use serde_json::value::RawValue;
 use tokio::net::TcpListener;
 
+use crate::apns::ApnsSender;
 use crate::config::{Config, KeysFile, Settings};
 use crate::delivery::{Answer, Delivery, Failing, Timings};
 use crate::http::AppState;
@@ -40,11 +42,24 @@ impl PushServer {
     pub fn new(settings: Settings, keys: &KeysFile, timings: Timings) -> anyhow::Result<Self> {
         settings.validate()?;
         let limits = &settings.limits;
+        let apns = settings
+            .apns
+            .as_ref()
+            .map(|apns| {
+                ApnsSender::new(
+                    apns.key()?,
+                    &apns.production_url,
+                    &apns.sandbox_url,
+                    timings.attempt_timeout,
+                )
+            })
+            .transpose()?;
         let sender = Sender::new(
             keys.vapid(&settings.contact)?,
             settings.allow_private_endpoints,
             limits.per_push_service,
             timings.attempt_timeout,
+            apns,
         )?;
         let delivery = Delivery::new(sender, limits.message_rate(), limits.max_pending, timings);
         let pruned = Arc::downgrade(&delivery);

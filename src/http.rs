@@ -24,7 +24,7 @@ use crate::delivery::{Answer, Delivery};
 use crate::endpoint;
 use crate::limits::AddressLimiter;
 use crate::message::Message;
-use crate::token::{MAX_ENDPOINT, Sealer, Subscription};
+use crate::token::{Apns, MAX_DEVICE_TOKEN, MAX_ENDPOINT, Sealer, Subscription, WebPush};
 
 const MAX_SUBSCRIPTION: usize = 4 * 1024;
 const MAX_NOTIFICATION: usize = 128 * 1024;
@@ -87,39 +87,98 @@ async fn allow_any_origin(answer: Response) -> Response {
 async fn info(State(state): State<Arc<AppState>>) -> Response {
     (
         CORS,
-        axum::Json(json!({ "vapid": state.delivery.vapid_public_key() })),
+        axum::Json(json!({
+            "vapid": state.delivery.vapid_public_key(),
+            "apns": state.settings.apns_topics(),
+        })),
     )
         .into_response()
 }
 
 #[derive(Deserialize)]
-struct SubscriptionRequest {
-    endpoint: String,
-    p256dh: String,
-    auth: String,
+#[serde(untagged)]
+enum SubscriptionRequest {
+    WebPush {
+        endpoint: String,
+        p256dh: String,
+        auth: String,
+    },
+    Apns {
+        /// The device token, in hex.
+        apns: String,
+        topic: String,
+        #[serde(default)]
+        sandbox: bool,
+    },
 }
 
 impl SubscriptionRequest {
-    fn check(self, allow_private: bool) -> anyhow::Result<Subscription> {
+    fn check(self, settings: &Settings) -> anyhow::Result<Subscription> {
+        match self {
+            Self::WebPush {
+                endpoint,
+                p256dh,
+                auth,
+            } => check_web_push(endpoint, &p256dh, &auth, settings.allow_private_endpoints)
+                .map(Subscription::WebPush),
+            Self::Apns {
+                apns,
+                topic,
+                sandbox,
+            } => {
+                ensure!(
+                    settings.apns_topics().contains(&topic),
+                    "this server does not send to {topic} through Apple"
+                );
+                let token = from_hex(&apns)
+                    .filter(|token| (1..=MAX_DEVICE_TOKEN).contains(&token.len()))
+                    .context("apns is not a device token in hex")?;
+                Ok(Subscription::Apns(Apns {
+                    token,
+                    topic,
+                    sandbox,
+                }))
+            }
+        }
+    }
+}
+
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(text.get(at..at + 2)?, 16).ok())
+        .collect()
+}
+
+fn check_web_push(
+    endpoint: String,
+    p256dh: &str,
+    auth: &str,
+    allow_private: bool,
+) -> anyhow::Result<WebPush> {
+    {
         ensure!(
-            self.endpoint.len() <= MAX_ENDPOINT,
+            endpoint.len() <= MAX_ENDPOINT,
             "the endpoint is over {MAX_ENDPOINT} bytes"
         );
-        endpoint::parse(&self.endpoint, allow_private).context("the endpoint cannot be used")?;
+        endpoint::parse(&endpoint, allow_private).context("the endpoint cannot be used")?;
         let p256dh = BASE64
-            .decode(&self.p256dh)
+            .decode(p256dh)
             .ok()
             .and_then(|key| <[u8; 65]>::try_from(key).ok());
         let p256dh = p256dh
             .filter(|key| PublicKey::from_sec1_bytes(key).is_ok())
             .context("p256dh is not an uncompressed P-256 public key in base64url")?;
         let auth = BASE64
-            .decode(&self.auth)
+            .decode(auth)
             .ok()
             .and_then(|auth| <[u8; 16]>::try_from(auth).ok());
         let auth = auth.context("auth is not 16 bytes in base64url")?;
-        Ok(Subscription {
-            endpoint: self.endpoint,
+        Ok(WebPush {
+            endpoint,
             p256dh,
             auth,
         })
@@ -143,8 +202,10 @@ async fn subscribe(
             .into_response();
     }
     let subscription = serde_json::from_slice::<SubscriptionRequest>(&body)
-        .map_err(|_| anyhow::anyhow!("expected endpoint, p256dh and auth in JSON"))
-        .and_then(|request| request.check(state.settings.allow_private_endpoints));
+        .map_err(|_| {
+            anyhow::anyhow!("expected endpoint, p256dh and auth, or apns and topic, in JSON")
+        })
+        .and_then(|request| request.check(&state.settings));
     let subscription = match subscription {
         Ok(subscription) => subscription,
         Err(e) => return (StatusCode::BAD_REQUEST, CORS, format!("{e:#}")).into_response(),

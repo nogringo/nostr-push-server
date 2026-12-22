@@ -1,6 +1,6 @@
 # Nostr push server
 
-Wakes a phone or a browser when something arrives for it on a Nostr relay. It stands between the two: relays call it through the webhooks of [NIP-9a](https://github.com/nostr-protocol/nips/pull/2194), and it sends what they give it as Web Push messages, which [UnifiedPush](https://unifiedpush.org) distributors and browsers understand. No Firebase account, no Google service.
+Wakes a phone or a browser when something arrives for it on a Nostr relay. It stands between the two: relays call it through the webhooks of [NIP-9a](https://github.com/nostr-protocol/nips/pull/2194), and it sends what they give it as Web Push messages, which [UnifiedPush](https://unifiedpush.org) distributors and browsers understand. No Firebase account, no Google service. An operator who holds the key of an iOS or macOS app can also reach it through Apple.
 
 It never connects to a relay and knows no Nostr account. The app subscribes on its relays itself, with a callback this server gave it.
 
@@ -10,7 +10,7 @@ It never connects to a relay and knows no Nostr account. The app subscribes on i
 - **Works with any NIP-9a relay and any app.** The server is not told which app, account or kind of event a callback is for.
 - **The event comes with the push.** When it fits (nearly 4 KB), the app shows the notification without opening a connection. When it does not, the push names the event and its relay.
 - **Quiet.** An event announced by several relays wakes the device once. In a flood, the device gets 20 messages, then is told once a minute to read its relays.
-- **Encrypted to the device.** Push services and distributors see sizes and times, not contents (RFC 8291).
+- **Encrypted to the device.** Push services and distributors see sizes and times, not contents (RFC 8291). Apple sees what the relay gave, which for a private message is a gift wrap.
 - **Easy to host.** One static binary or a small distroless image (amd64 and arm64), and one keys file.
 
 ## Using it from an app
@@ -38,7 +38,25 @@ It never connects to a relay and knows no Nostr account. The app subscribes on i
 
    The server does not check events. Check the id and the signature, and ignore what you did not subscribe to.
 
-When the endpoint changes, ask for a new callback and replace your subscriptions. The old ones go away on their own: the push service no longer knows the device, the server answers `404`, and NIP-9a relays delete the subscription.
+When the endpoint changes, ask for a new callback and replace your subscriptions.
+
+### On an Apple device
+
+Apple delivers only what the holder of the key of an app sends, so this works for the apps whose key the operator put in the `[apns]` section of the configuration. `GET /v1/info` lists their bundle ids under `apns`.
+
+1. **Ask for a callback** with the device token of the app, in hex, its bundle id, and whether it is a development build, which Apple reaches from its sandbox:
+
+   ```http
+   POST /v1/subscriptions
+   Content-Type: application/json
+
+   {"apns": "<device token>", "topic": "<bundle id>", "sandbox": false}
+   ```
+
+2. **The callback comes as a background notification**, `{"aps": {"content-available": 1}, "callback": "<url>"}`, which iOS gives to an app that runs. Ask for it while the app is in front.
+3. **The other messages come as alerts**, with the keys of the table above next to `aps`. The alert names a localization key, `NOSTR_EVENT` or `NOSTR_SYNC`, so the app gives the text the user sees in its `Localizable.strings`. It carries `mutable-content`: a notification service extension of the app reads the event and replaces the text, or shows that one when it cannot. A sync replaces the one before (`apns-collapse-id`).
+
+An app that was removed, or a token Apple refuses, gets the relays the same `404` as a device gone from Web Push. The old ones go away on their own: the push service no longer knows the device, the server answers `404`, and NIP-9a relays delete the subscription.
 
 ## What relays get
 
@@ -83,7 +101,7 @@ The crate is also a library, for a relay or another server that wants to do push
 
 ```toml
 [dependencies]
-nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.3.0" }
+nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.4.0" }
 ```
 
 `PushServer::new` takes its settings and its keys. `router()` gives an axum router to nest where `public_url` says. A relay in the same program calls `token_of`, `is_valid` and `notify` in place of the HTTP requests of NIP-9a. [iolite-server](https://github.com/nogringo/iolite-server) uses it this way.
@@ -92,7 +110,7 @@ nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag
 
 - **The server learns**, while it handles a message: the endpoint of the device, the address and URL of the relay, and the event when the relay gives it. It writes none of it to disk or to its log. In memory it keeps, per device, a hash of the endpoint and the ids of the events of the last 5 minutes, then forgets them. The addresses of the apps that subscribe are in memory too, for the limit of subscriptions.
 - **The relay learns** that the subscription leads to this server, not the endpoint: the token is encrypted.
-- **The push service learns** that this server sends messages to a device, their size and their time.
+- **The push service learns** that this server sends messages to a device, their size and their time. Apple, which does not encrypt to the device, also sees what the relay gave, and which app it is for.
 
 The server only calls endpoints on public addresses over https, checks the address it really connects to, and follows no redirect, so it cannot be used to reach the network it runs in. `allow_private_endpoints` lifts this for a push service of your own.
 

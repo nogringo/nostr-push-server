@@ -1,9 +1,9 @@
 [package]
 name = "nostr-push-server"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
-description = "Turns the NIP-9a webhooks of Nostr relays into Web Push and UnifiedPush messages"
+description = "Turns the NIP-9a webhooks of Nostr relays into Web Push, UnifiedPush and APNs messages"
 
 [dependencies]
 aes-gcm = "0.11.1"
@@ -14,7 +14,7 @@ chacha20poly1305 = "0.11.0"
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.4"
 hkdf = "0.13.0"
-p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "getrandom", "precomputed-tables", "std"] }
+p256 = { version = "0.14.0", default-features = false, features = ["ecdh", "ecdsa", "getrandom", "pem", "precomputed-tables", "std"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["raw_value"] }

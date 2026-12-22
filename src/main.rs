@@ -50,6 +50,9 @@ async fn main() -> anyhow::Result<()> {
             let config = Config::load(&config)?;
             let keys = config.keys()?;
             keys.sealing_keys()?;
+            if let Some(apns) = &config.apns {
+                apns.key()?;
+            }
             println!(
                 "configuration ok, VAPID public key {}",
                 keys.vapid(&config.contact)?.public_key()
