@@ -233,9 +233,11 @@ impl ApnsSender {
         if let Some(topic) = message.topic() {
             request = request.header("apns-collapse-id", topic);
         }
+        let environment = if to.sandbox { "sandbox" } else { "production" };
         let response = match request.body(body).send().await {
             Ok(response) => response,
-            Err(_) => {
+            Err(e) => {
+                tracing::debug!("cannot reach APNs in {environment}: {e:#}");
                 return Outcome::Retry {
                     status: None,
                     after: None,
@@ -248,10 +250,16 @@ impl ApnsSender {
         let reason = serde_json::from_slice::<Refusal>(&body)
             .map(|refusal| refusal.reason)
             .unwrap_or_default();
+        tracing::debug!(
+            "APNs answered {status} {reason} to a {push_type} push in {environment}, apns-id {}",
+            headers
+                .get("apns-id")
+                .and_then(|id| id.to_str().ok())
+                .unwrap_or("none"),
+        );
         if status == StatusCode::FORBIDDEN {
             let signer = self.signer_of(to);
             signer.forget();
-            let environment = if to.sandbox { "sandbox" } else { "production" };
             match reason.as_str() {
                 "ExpiredProviderToken" => {}
                 "BadEnvironmentKeyInToken" => tracing::error!(

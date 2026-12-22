@@ -1,6 +1,6 @@
 [package]
 name = "nostr-push-server"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 description = "Turns the NIP-9a webhooks of Nostr relays into Web Push, UnifiedPush and APNs messages"
