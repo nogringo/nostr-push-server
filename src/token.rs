@@ -16,6 +16,7 @@ pub const MAX_TOPIC: usize = 255;
 const VERSION: u8 = 1;
 const WEB_PUSH: u8 = 1;
 const APNS: u8 = 2;
+const ENCRYPTED_APNS: u8 = 3;
 const NONCE: usize = 24;
 
 /// Where an app gets its push messages.
@@ -25,12 +26,30 @@ pub enum Subscription {
     Apns(Apns),
 }
 
-/// An endpoint of a push service, and the keys the app reads its messages with.
+/// What messages are encrypted with, for the app alone to read (RFC 8291).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceKeys {
+    pub p256dh: [u8; 65],
+    pub auth: [u8; 16],
+}
+
+impl DeviceKeys {
+    fn split_from(bytes: &[u8]) -> Option<(Self, &[u8])> {
+        let (p256dh, rest) = bytes.split_first_chunk()?;
+        let (auth, rest) = rest.split_first_chunk()?;
+        let keys = Self {
+            p256dh: *p256dh,
+            auth: *auth,
+        };
+        Some((keys, rest))
+    }
+}
+
+/// An endpoint of a push service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebPush {
     pub endpoint: String,
-    pub p256dh: [u8; 65],
-    pub auth: [u8; 16],
+    pub keys: DeviceKeys,
 }
 
 /// An app on an Apple device, which Apple reaches for whoever holds the key of the app.
@@ -41,6 +60,8 @@ pub struct Apns {
     pub topic: String,
     /// A development build, which Apple reaches from its sandbox.
     pub sandbox: bool,
+    /// Without them, Apple reads the messages.
+    pub keys: Option<DeviceKeys>,
 }
 
 /// The first key seals, all of them open.
@@ -66,8 +87,8 @@ impl Sealer {
         let plaintext = match subscription {
             Subscription::WebPush(to) => [
                 [WEB_PUSH].as_slice(),
-                &to.p256dh,
-                &to.auth,
+                &to.keys.p256dh,
+                &to.keys.auth,
                 to.endpoint.as_bytes(),
             ]
             .concat(),
@@ -76,8 +97,13 @@ impl Sealer {
                     to.token.len() <= MAX_DEVICE_TOKEN && to.topic.len() <= MAX_TOPIC,
                     "device token or topic too long"
                 );
+                let start = match &to.keys {
+                    Some(keys) => [[ENCRYPTED_APNS].as_slice(), &keys.p256dh, &keys.auth].concat(),
+                    None => vec![APNS],
+                };
                 [
-                    [APNS, u8::from(to.sandbox), to.token.len() as u8].as_slice(),
+                    start.as_slice(),
+                    &[u8::from(to.sandbox), to.token.len() as u8],
                     &to.token,
                     to.topic.as_bytes(),
                 ]
@@ -118,45 +144,55 @@ impl Sealer {
 
         match plaintext.split_first()? {
             (&WEB_PUSH, rest) => {
-                let (p256dh, rest) = rest.split_first_chunk::<65>()?;
-                let (auth, endpoint) = rest.split_first_chunk::<16>()?;
+                let (keys, endpoint) = DeviceKeys::split_from(rest)?;
                 Some(Subscription::WebPush(WebPush {
                     endpoint: str::from_utf8(endpoint).ok()?.into(),
-                    p256dh: *p256dh,
-                    auth: *auth,
+                    keys,
                 }))
             }
-            (&APNS, rest) => {
-                let ([sandbox, size], rest) = rest.split_first_chunk::<2>()?;
-                let (token, topic) = rest.split_at_checked(usize::from(*size))?;
-                Some(Subscription::Apns(Apns {
-                    token: token.to_vec(),
-                    topic: str::from_utf8(topic).ok()?.into(),
-                    sandbox: *sandbox == 1,
-                }))
+            (&APNS, rest) => open_apns(None, rest),
+            (&ENCRYPTED_APNS, rest) => {
+                let (keys, rest) = DeviceKeys::split_from(rest)?;
+                open_apns(Some(keys), rest)
             }
             _ => None,
         }
     }
 }
 
+fn open_apns(keys: Option<DeviceKeys>, bytes: &[u8]) -> Option<Subscription> {
+    let ([sandbox, size], rest) = bytes.split_first_chunk::<2>()?;
+    let (token, topic) = rest.split_at_checked(usize::from(*size))?;
+    Some(Subscription::Apns(Apns {
+        token: token.to_vec(),
+        topic: str::from_utf8(topic).ok()?.into(),
+        sandbox: *sandbox == 1,
+        keys,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const KEYS: DeviceKeys = DeviceKeys {
+        p256dh: [4; 65],
+        auth: [9; 16],
+    };
+
     fn subscription(endpoint: String) -> Subscription {
         Subscription::WebPush(WebPush {
             endpoint,
-            p256dh: [4; 65],
-            auth: [9; 16],
+            keys: KEYS,
         })
     }
 
-    fn apple(topic: &str) -> Subscription {
+    fn apple(topic: &str, keys: Option<DeviceKeys>) -> Subscription {
         Subscription::Apns(Apns {
             token: vec![0xab; 32],
             topic: topic.into(),
             sandbox: true,
+            keys,
         })
     }
 
@@ -176,19 +212,42 @@ mod tests {
     #[test]
     fn opens_what_it_sealed_for_an_apple_device() {
         let sealer = Sealer::new(&[[1; 32]]);
-        let subscription = apple("com.example.app");
-        let token = sealer.seal(&subscription).unwrap();
-        assert_eq!(sealer.open(&token), Some(subscription));
+        for keys in [None, Some(KEYS)] {
+            let subscription = apple("com.example.app", keys);
+            let token = sealer.seal(&subscription).unwrap();
+            assert_eq!(sealer.open(&token), Some(subscription));
+        }
 
         let longest = Subscription::Apns(Apns {
             token: vec![1; MAX_DEVICE_TOKEN],
             topic: "a".repeat(MAX_TOPIC),
             sandbox: false,
+            keys: Some(KEYS),
         });
         let token = sealer.seal(&longest).unwrap();
         assert!(token.len() <= MAX_TOKEN);
         assert_eq!(sealer.open(&token), Some(longest));
-        assert!(sealer.seal(&apple(&"a".repeat(MAX_TOPIC + 1))).is_err());
+        let too_long = apple(&"a".repeat(MAX_TOPIC + 1), None);
+        assert!(sealer.seal(&too_long).is_err());
+    }
+
+    #[test]
+    fn opens_an_apple_token_made_before_there_were_keys() {
+        let plaintext = [[2, 1, 32].as_slice(), &[0xab; 32], b"com.example.app"].concat();
+        let sealed = XChaCha20Poly1305::new(&[1; 32].into())
+            .encrypt(
+                &XNonce::from([5; NONCE]),
+                Payload {
+                    msg: &plaintext,
+                    aad: &[1],
+                },
+            )
+            .unwrap();
+        let token = BASE64_URL_SAFE_NO_PAD.encode([[1].as_slice(), &[5; NONCE], &sealed].concat());
+        assert_eq!(
+            Sealer::new(&[[1; 32]]).open(&token),
+            Some(apple("com.example.app", None))
+        );
     }
 
     #[test]

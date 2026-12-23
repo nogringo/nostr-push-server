@@ -2,7 +2,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
@@ -24,7 +24,9 @@ use crate::delivery::{Answer, Delivery};
 use crate::endpoint;
 use crate::limits::AddressLimiter;
 use crate::message::Message;
-use crate::token::{Apns, MAX_DEVICE_TOKEN, MAX_ENDPOINT, Sealer, Subscription, WebPush};
+use crate::token::{
+    Apns, DeviceKeys, MAX_DEVICE_TOKEN, MAX_ENDPOINT, Sealer, Subscription, WebPush,
+};
 
 const MAX_SUBSCRIPTION: usize = 4 * 1024;
 const MAX_NOTIFICATION: usize = 128 * 1024;
@@ -109,6 +111,8 @@ enum SubscriptionRequest {
         topic: String,
         #[serde(default)]
         sandbox: bool,
+        p256dh: Option<String>,
+        auth: Option<String>,
     },
 }
 
@@ -125,6 +129,8 @@ impl SubscriptionRequest {
                 apns,
                 topic,
                 sandbox,
+                p256dh,
+                auth,
             } => {
                 ensure!(
                     settings.apns_topics().contains(&topic),
@@ -133,10 +139,16 @@ impl SubscriptionRequest {
                 let token = from_hex(&apns)
                     .filter(|token| (1..=MAX_DEVICE_TOKEN).contains(&token.len()))
                     .context("apns is not a device token in hex")?;
+                let keys = match (p256dh, auth) {
+                    (Some(p256dh), Some(auth)) => Some(check_keys(&p256dh, &auth)?),
+                    (None, None) => None,
+                    _ => bail!("p256dh and auth go together"),
+                };
                 Ok(Subscription::Apns(Apns {
                     token,
                     topic,
                     sandbox,
+                    keys,
                 }))
             }
         }
@@ -159,30 +171,31 @@ fn check_web_push(
     auth: &str,
     allow_private: bool,
 ) -> anyhow::Result<WebPush> {
-    {
-        ensure!(
-            endpoint.len() <= MAX_ENDPOINT,
-            "the endpoint is over {MAX_ENDPOINT} bytes"
-        );
-        endpoint::parse(&endpoint, allow_private).context("the endpoint cannot be used")?;
-        let p256dh = BASE64
-            .decode(p256dh)
-            .ok()
-            .and_then(|key| <[u8; 65]>::try_from(key).ok());
-        let p256dh = p256dh
-            .filter(|key| PublicKey::from_sec1_bytes(key).is_ok())
-            .context("p256dh is not an uncompressed P-256 public key in base64url")?;
-        let auth = BASE64
-            .decode(auth)
-            .ok()
-            .and_then(|auth| <[u8; 16]>::try_from(auth).ok());
-        let auth = auth.context("auth is not 16 bytes in base64url")?;
-        Ok(WebPush {
-            endpoint,
-            p256dh,
-            auth,
-        })
-    }
+    ensure!(
+        endpoint.len() <= MAX_ENDPOINT,
+        "the endpoint is over {MAX_ENDPOINT} bytes"
+    );
+    endpoint::parse(&endpoint, allow_private).context("the endpoint cannot be used")?;
+    Ok(WebPush {
+        endpoint,
+        keys: check_keys(p256dh, auth)?,
+    })
+}
+
+fn check_keys(p256dh: &str, auth: &str) -> anyhow::Result<DeviceKeys> {
+    let p256dh = BASE64
+        .decode(p256dh)
+        .ok()
+        .and_then(|key| <[u8; 65]>::try_from(key).ok());
+    let p256dh = p256dh
+        .filter(|key| PublicKey::from_sec1_bytes(key).is_ok())
+        .context("p256dh is not an uncompressed P-256 public key in base64url")?;
+    let auth = BASE64
+        .decode(auth)
+        .ok()
+        .and_then(|auth| <[u8; 16]>::try_from(auth).ok());
+    let auth = auth.context("auth is not 16 bytes in base64url")?;
+    Ok(DeviceKeys { p256dh, auth })
 }
 
 /// For Web Push, the callback goes to the device and is not in the answer: only who reads the messages of an endpoint

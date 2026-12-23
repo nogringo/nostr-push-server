@@ -15,7 +15,8 @@ use serde::Deserialize;
 
 use crate::message::Message;
 use crate::sender::Outcome;
-use crate::token::Apns;
+use crate::token::{Apns, DeviceKeys};
+use crate::webpush;
 
 /// What Apple takes in one notification.
 pub const MAX_PAYLOAD: usize = 4096;
@@ -80,19 +81,34 @@ fn aps_of(message: &Message) -> &'static str {
     }
 }
 
+const ENCRYPTED: &str = r#""encrypted":""#;
+const END: &str = r#""}"#;
+
 /// The message of Web Push, with what Apple needs around it. Without the event when it would not fit, or
-/// with `short`.
-fn push_of(message: &Message, short: bool) -> Push {
+/// with `short`. Apple reads it when the device gave no keys.
+fn push_of(message: &Message, keys: Option<&DeviceKeys>, short: bool) -> anyhow::Result<Push> {
     let aps = aps_of(message);
-    // both are JSON objects: the message goes on after the opening brace of its own
-    let room = MAX_PAYLOAD - aps.len() + 1;
-    let payload = if short {
-        message.short_payload()
-    } else {
-        message.payload_up_to(room)
+    let payload_up_to = |room| {
+        if short {
+            message.short_payload()
+        } else {
+            message.payload_up_to(room)
+        }
     };
-    let body = [aps.as_bytes(), &payload[1..]].concat();
-    match message {
+    let body = match keys {
+        Some(keys) => {
+            let characters = MAX_PAYLOAD - aps.len() - ENCRYPTED.len() - END.len();
+            let payload = payload_up_to(characters * 3 / 4 - webpush::OVERHEAD);
+            let encrypted = BASE64_URL_SAFE_NO_PAD.encode(webpush::encrypt(keys, &payload)?);
+            [aps, ENCRYPTED, &encrypted, END].concat().into_bytes()
+        }
+        None => {
+            // both are JSON objects: the message goes on after the opening brace of its own
+            let payload = payload_up_to(MAX_PAYLOAD - aps.len() + 1);
+            [aps.as_bytes(), &payload[1..]].concat()
+        }
+    };
+    Ok(match message {
         Message::Callback(_) => Push {
             body,
             push_type: "background",
@@ -104,7 +120,7 @@ fn push_of(message: &Message, short: bool) -> Push {
             push_type: "alert",
             priority: "10",
         },
-    }
+    })
 }
 
 /// A key, and the token last made with it.
@@ -203,11 +219,14 @@ impl ApnsSender {
     }
 
     async fn request(&self, to: &Apns, message: &Message, short: bool) -> Outcome {
-        let Push {
+        let Ok(Push {
             body,
             push_type,
             priority,
-        } = push_of(message, short);
+        }) = push_of(message, to.keys.as_ref(), short)
+        else {
+            return Outcome::Unusable;
+        };
         let Ok(url) = self
             .service_of(to)
             .join(&format!("3/device/{}", hex(&to.token)))
@@ -306,6 +325,7 @@ pub fn hex(bytes: &[u8]) -> String {
 mod tests {
     use p256::ecdsa::VerifyingKey;
     use p256::ecdsa::signature::Verifier;
+    use p256::elliptic_curve::Generate;
     use serde_json::value::RawValue;
     use serde_json::{Value, json};
 
@@ -348,6 +368,10 @@ PlqXzjZfc7OfZO954zugtsfFxMV64VAVmUu0sZSOCW660guGdw5d8g5o
         assert!(ApnsKey::from_pem("ABCDE12345", "KEY1234567", "not a key").is_err());
     }
 
+    fn clear(message: &Message) -> Push {
+        push_of(message, None, false).unwrap()
+    }
+
     fn event(content: usize) -> Message {
         let event = format!(r#"{{"id":"ab","content":"{}"}}"#, "x".repeat(content));
         Message::Event {
@@ -359,7 +383,7 @@ PlqXzjZfc7OfZO954zugtsfFxMV64VAVmUu0sZSOCW660guGdw5d8g5o
 
     #[test]
     fn an_event_comes_with_an_alert_the_app_replaces() {
-        let push = push_of(&event(10), false);
+        let push = clear(&event(10));
         assert_eq!(push.push_type, "alert");
         assert_eq!(push.priority, "10");
         let body: Value = serde_json::from_slice(&push.body).unwrap();
@@ -378,10 +402,10 @@ PlqXzjZfc7OfZO954zugtsfFxMV64VAVmUu0sZSOCW660guGdw5d8g5o
 
     #[test]
     fn an_event_that_does_not_fit_is_only_named() {
-        let overhead = push_of(&event(0), false).body.len();
-        let fits = push_of(&event(MAX_PAYLOAD - overhead), false).body;
+        let overhead = clear(&event(0)).body.len();
+        let fits = clear(&event(MAX_PAYLOAD - overhead)).body;
         assert_eq!(fits.len(), MAX_PAYLOAD);
-        let named = push_of(&event(MAX_PAYLOAD - overhead + 1), false).body;
+        let named = clear(&event(MAX_PAYLOAD - overhead + 1)).body;
         let named: Value = serde_json::from_slice(&named).unwrap();
         assert_eq!(named["id"], "ab");
         assert_eq!(named["relay"], "wss://relay.example");
@@ -390,11 +414,23 @@ PlqXzjZfc7OfZO954zugtsfFxMV64VAVmUu0sZSOCW660guGdw5d8g5o
     }
 
     #[test]
+    fn an_encrypted_event_takes_more_room() {
+        let device = p256::Sec1Point::from(p256::SecretKey::generate().public_key());
+        let keys = DeviceKeys {
+            p256dh: device.as_bytes().try_into().unwrap(),
+            auth: [7; 16],
+        };
+        let size_of = |payload: usize| {
+            let message = event(payload - event(0).payload().len());
+            push_of(&message, Some(&keys), false).unwrap().body.len()
+        };
+        assert_eq!(size_of(2897), MAX_PAYLOAD);
+        assert!(size_of(2898) < 500, "only named");
+    }
+
+    #[test]
     fn the_callback_is_for_the_app_alone() {
-        let push = push_of(
-            &Message::Callback("https://push.example/n/abc".into()),
-            false,
-        );
+        let push = clear(&Message::Callback("https://push.example/n/abc".into()));
         assert_eq!(push.push_type, "background");
         assert_eq!(push.priority, "5");
         let body: Value = serde_json::from_slice(&push.body).unwrap();
@@ -405,7 +441,7 @@ PlqXzjZfc7OfZO954zugtsfFxMV64VAVmUu0sZSOCW660guGdw5d8g5o
                 "callback": "https://push.example/n/abc",
             })
         );
-        let sync: Value = serde_json::from_slice(&push_of(&Message::Sync, false).body).unwrap();
+        let sync: Value = serde_json::from_slice(&clear(&Message::Sync).body).unwrap();
         assert_eq!(sync["sync"], true);
         assert_eq!(sync["aps"]["alert"]["loc-key"], "NOSTR_SYNC");
     }

@@ -11,7 +11,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use common::{Server, config, wrap};
+use common::{DeviceKeys, Server, config, wrap};
 use nostr_push_server::config::{ApnsSettings, Config};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -129,12 +129,16 @@ fn subscription(sandbox: bool) -> Value {
     json!({ "apns": TOKEN, "topic": TOPIC, "sandbox": sandbox })
 }
 
-/// The callback an Apple device gets in the answer, as the server reaches it here.
 async fn callback_of(server: &Server, sandbox: bool) -> String {
+    callback_for(server, &subscription(sandbox)).await
+}
+
+/// The callback an Apple device gets in the answer, as the server reaches it here.
+async fn callback_for(server: &Server, subscription: &Value) -> String {
     let answer = server
         .http
         .post(format!("{}/v1/subscriptions", server.url))
-        .json(&subscription(sandbox))
+        .json(subscription)
         .send()
         .await
         .unwrap();
@@ -255,6 +259,79 @@ async fn an_event_comes_as_an_alert_the_app_replaces() {
     let named = device.next().await.body;
     assert_eq!(named["id"], wrap(2, 1000)["id"]);
     assert!(named.get("event").is_none());
+}
+
+/// What the notification service extension of the app opens. Apple sees the rest.
+fn opened(request: &Request, keys: &DeviceKeys) -> Value {
+    use base64::Engine;
+    let body = request.body.as_object().unwrap();
+    assert_eq!(body.keys().collect::<Vec<_>>(), ["aps", "encrypted"]);
+    assert_eq!(body["aps"]["mutable-content"], 1);
+    let encrypted = body["encrypted"].as_str().unwrap();
+    let encrypted = base64::prelude::BASE64_URL_SAFE_NO_PAD
+        .decode(encrypted)
+        .unwrap();
+    keys.open(&encrypted)
+}
+
+#[tokio::test]
+async fn apple_does_not_read_what_is_for_a_device_with_keys() {
+    let mut device = Device::start().await;
+    let mut config = device.config();
+    config.limits.burst = 3;
+    let server = Server::start(config).await;
+    let keys = DeviceKeys::generate();
+    let callback = callback_for(&server, &keys.add_to(subscription(false))).await;
+
+    let whole = wrap(1, 1000);
+    assert_eq!(server.notify(&callback, &whole).await, StatusCode::OK);
+    let request = device.next().await;
+    assert_eq!(request.body["aps"]["alert"]["loc-key"], "NOSTR_EVENT");
+    assert_eq!(opened(&request, &keys), json!({ "event": whole["event"] }));
+
+    let named = |id| json!({ "id": wrap(id, 0)["id"], "relay": whole["relay"], "kind": 1059 });
+    let too_large = wrap(2, 3000);
+    assert_eq!(server.notify(&callback, &too_large).await, StatusCode::OK);
+    assert_eq!(opened(&device.next().await, &keys), named(2));
+
+    device.answer_next(413, "PayloadTooLarge");
+    assert_eq!(
+        server.notify(&callback, &wrap(3, 1000)).await,
+        StatusCode::OK
+    );
+    assert!(opened(&device.next().await, &keys)["event"].is_object());
+    assert_eq!(opened(&device.next().await, &keys), named(3));
+
+    server.notify(&callback, &wrap(4, 10)).await;
+    let sync = device.next().await;
+    assert_eq!(sync.body["aps"]["alert"]["loc-key"], "NOSTR_SYNC");
+    assert_eq!(opened(&sync, &keys), json!({ "sync": true }));
+}
+
+#[tokio::test]
+async fn refuses_keys_it_could_not_encrypt_with() {
+    let device = Device::start().await;
+    let server = Server::start(device.config()).await;
+    let whole = DeviceKeys::generate().add_to(subscription(false));
+    assert_eq!(server.subscribe(&whole).await, StatusCode::OK);
+    let with = |key: &str, value: Value| {
+        let mut subscription = whole.clone();
+        subscription[key] = value;
+        subscription
+    };
+    for subscription in [
+        with("p256dh", Value::Null),
+        with("auth", Value::Null),
+        with("p256dh", json!("A".repeat(87))),
+        with("p256dh", json!(1)),
+        with("auth", json!("AAAA")),
+    ] {
+        assert_eq!(
+            server.subscribe(&subscription).await,
+            StatusCode::BAD_REQUEST,
+            "{subscription}"
+        );
+    }
 }
 
 #[tokio::test]

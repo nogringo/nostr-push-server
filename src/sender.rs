@@ -105,7 +105,7 @@ impl Sender {
     }
 
     async fn request(&self, url: &Url, to: &WebPush, payload: &[u8], message: &Message) -> Outcome {
-        let Ok(body) = webpush::encrypt(&to.p256dh, &to.auth, payload) else {
+        let Ok(body) = webpush::encrypt(&to.keys, payload) else {
             return Outcome::Unusable;
         };
         let mut request = self

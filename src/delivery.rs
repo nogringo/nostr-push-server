@@ -381,8 +381,13 @@ mod tests {
     use p256::elliptic_curve::Generate;
 
     use super::*;
-    use crate::token::WebPush;
+    use crate::token::{DeviceKeys, WebPush};
     use crate::webpush::Vapid;
+
+    const KEYS: DeviceKeys = DeviceKeys {
+        p256dh: [4; 65],
+        auth: [0; 16],
+    };
 
     fn delivery() -> Arc<Delivery> {
         let vapid = Vapid::new(
@@ -403,8 +408,7 @@ mod tests {
         let delivery = delivery();
         let to = Subscription::WebPush(WebPush {
             endpoint: "https://push.example/a".into(),
-            p256dh: [4; 65],
-            auth: [0; 16],
+            keys: KEYS,
         });
         let now = Instant::now();
         delivery.with_device(&to, now, |device| {
@@ -430,8 +434,7 @@ mod tests {
         let to = |endpoint: &str| {
             Subscription::WebPush(WebPush {
                 endpoint: endpoint.into(),
-                p256dh: [4; 65],
-                auth: [0; 16],
+                keys: KEYS,
             })
         };
         let silent = Outcome::Retry {

@@ -14,8 +14,12 @@ use p256::elliptic_curve::Generate;
 use p256::{PublicKey, Sec1Point, SecretKey};
 use sha2::Sha256;
 
-/// A push service has to take bodies of 4096 bytes, of which the encryption uses 103.
-pub const MAX_PLAINTEXT: usize = 3993;
+use crate::token::DeviceKeys;
+
+/// What the encryption adds to a message.
+pub const OVERHEAD: usize = 103;
+/// A push service has to take bodies of 4096 bytes.
+pub const MAX_PLAINTEXT: usize = 4096 - OVERHEAD;
 const RECORD_SIZE: u32 = 4096;
 /// Ends the last record of RFC 8188.
 const LAST_RECORD: u8 = 2;
@@ -23,18 +27,17 @@ const LAST_RECORD: u8 = 2;
 /// RFC 8292 allows 24 hours at most.
 const VAPID_LIFETIME: Duration = Duration::from_secs(12 * 3600);
 
-/// The body of a push message only the holder of `p256dh` and `auth` reads.
-pub fn encrypt(p256dh: &[u8; 65], auth: &[u8; 16], plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
+/// The body of a push message only the device with these keys reads.
+pub fn encrypt(keys: &DeviceKeys, plaintext: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut salt = [0; 16];
     getrandom::fill(&mut salt).context("no randomness")?;
-    encrypt_with(&SecretKey::generate(), &salt, p256dh, auth, plaintext)
+    encrypt_with(&SecretKey::generate(), &salt, keys, plaintext)
 }
 
 fn encrypt_with(
     secret: &SecretKey,
     salt: &[u8; 16],
-    p256dh: &[u8; 65],
-    auth: &[u8; 16],
+    DeviceKeys { p256dh, auth }: &DeviceKeys,
     plaintext: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(plaintext.len() <= MAX_PLAINTEXT, "message too large");
@@ -133,8 +136,10 @@ mod tests {
         let body = encrypt_with(
             &secret,
             &bytes("DGv6ra1nlYgDCS1FRnbzlw"),
-            &bytes("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"),
-            &bytes("BTBZMqHH6r4Tts7J_aSIgg"),
+            &DeviceKeys {
+                p256dh: bytes("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4"),
+                auth: bytes("BTBZMqHH6r4Tts7J_aSIgg"),
+            },
             b"When I grow up, I want to be a watermelon",
         )
         .unwrap();
@@ -147,14 +152,12 @@ mod tests {
     #[test]
     fn the_largest_message_fills_the_body_of_a_push() {
         let device = Sec1Point::from(SecretKey::generate().public_key());
-        let p256dh = device.as_bytes().try_into().unwrap();
-        assert_eq!(
-            encrypt(&p256dh, &[7; 16], &[b'a'; MAX_PLAINTEXT])
-                .unwrap()
-                .len(),
-            4096
-        );
-        assert!(encrypt(&p256dh, &[7; 16], &[b'a'; MAX_PLAINTEXT + 1]).is_err());
+        let keys = DeviceKeys {
+            p256dh: device.as_bytes().try_into().unwrap(),
+            auth: [7; 16],
+        };
+        assert_eq!(encrypt(&keys, &[b'a'; MAX_PLAINTEXT]).unwrap().len(), 4096);
+        assert!(encrypt(&keys, &[b'a'; MAX_PLAINTEXT + 1]).is_err());
     }
 
     #[test]

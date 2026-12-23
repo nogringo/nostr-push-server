@@ -10,7 +10,7 @@ It never connects to a relay and knows no Nostr account. The app subscribes on i
 - **Works with any NIP-9a relay and any app.** The server is not told which app, account or kind of event a callback is for.
 - **The event comes with the push.** When it fits (nearly 4 KB), the app shows the notification without opening a connection. When it does not, the push names the event and its relay.
 - **Quiet.** An event announced by several relays wakes the device once. In a flood, the device gets 20 messages, then is told once a minute to read its relays.
-- **Encrypted to the device.** Push services and distributors see sizes and times, not contents (RFC 8291). Apple sees what the relay gave, which for a private message is a gift wrap.
+- **Encrypted to the device.** Push services and distributors see sizes and times, not contents (RFC 8291). So does Apple when the app gives keys, which are optional there.
 - **Easy to host.** One static binary or a small distroless image (amd64 and arm64), and one keys file.
 
 ## Using it from an app
@@ -52,11 +52,13 @@ Apple delivers only what the holder of the key of an app sends, so this works fo
    POST /v1/subscriptions
    Content-Type: application/json
 
-   {"apns": "<device token>", "topic": "<bundle id>", "sandbox": false}
+   {"apns": "<device token>", "topic": "<bundle id>", "sandbox": false, "p256dh": "<base64url>", "auth": "<base64url>"}
    ```
 
+   `p256dh` and `auth` are those of Web Push, made by the app: the public half of a P-256 key pair, uncompressed, and 16 random bytes. They go together and are optional. Without them, Apple reads the messages, and with them only the app does. Keep the private key and `auth` in a keychain the notification service extension shares, readable while the device is locked.
+
 2. **The callback comes in the answer**, `200` with `{"callback": "<url>"}`. Unlike Web Push, it does not go through the device: a device token only ever leads to Apple, and iOS may hold a background notification for long, or drop it.
-3. **The other messages come as alerts**, with the keys of the table above next to `aps`. The alert names a localization key, `NOSTR_EVENT` or `NOSTR_SYNC`, so the app gives the text the user sees in its `Localizable.strings`. It carries `mutable-content`: a notification service extension of the app reads the event and replaces the text, or shows that one when it cannot. A sync replaces the one before (`apns-collapse-id`).
+3. **The other messages come as alerts.** For an app that gave keys, next to `aps` is only `encrypted`: in base64url without padding, the body a Web Push message would have (RFC 8291, `aes128gcm`), which opens to one of the objects of the table above. An event fits up to 2.8 KB then. For an app that gave none, the keys of that table are next to `aps`, in clear. The alert names a localization key, `NOSTR_EVENT` or `NOSTR_SYNC`, so the app gives the text the user sees in its `Localizable.strings`. It carries `mutable-content`: a notification service extension of the app opens and reads the event, and replaces the text, or shows that one when it cannot. A sync replaces the one before (`apns-collapse-id`).
 
 An app that was removed, or a token Apple refuses, gets the relays the same `404` as a device gone from Web Push. The old ones go away on their own: the push service no longer knows the device, the server answers `404`, and NIP-9a relays delete the subscription.
 
@@ -112,7 +114,7 @@ nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag
 
 - **The server learns**, while it handles a message: the endpoint of the device, the address and URL of the relay, and the event when the relay gives it. It writes none of it to disk or to its log. In memory it keeps, per device, a hash of the endpoint and the ids of the events of the last 5 minutes, then forgets them. The addresses of the apps that subscribe are in memory too, for the limit of subscriptions.
 - **The relay learns** that the subscription leads to this server, not the endpoint: the token is encrypted.
-- **The push service learns** that this server sends messages to a device, their size and their time. Apple, which does not encrypt to the device, also sees what the relay gave, and which app it is for.
+- **The push service learns** that this server sends messages to a device, their size, their time and how long to keep them, which is a minute for an ephemeral event. Apple also sees which app it is for, and whether it is about an event or a sync. It sees what the relay gave too when the app gave no keys: for a private message, a gift wrap, whose `p` tag names the account.
 
 The server only calls endpoints on public addresses over https, checks the address it really connects to, and follows no redirect, so it cannot be used to reach the network it runs in. `allow_private_endpoints` lifts this for a push service of your own.
 

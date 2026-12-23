@@ -32,9 +32,14 @@ pub struct Received {
 /// What the push service answers next, after a delay. It accepts once the list is empty.
 pub type Answers = Arc<Mutex<VecDeque<(StatusCode, Option<&'static str>, Duration)>>>;
 
-pub struct Device {
+/// What a device reads its messages with.
+pub struct DeviceKeys {
     secret: SecretKey,
     auth: [u8; 16],
+}
+
+pub struct Device {
+    keys: DeviceKeys,
     pub endpoint: String,
     pub answers: Answers,
     received: mpsc::UnboundedReceiver<(HeaderMap, Bytes)>,
@@ -59,8 +64,7 @@ impl Device {
         let endpoint = format!("http://{}/up", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
-            secret: SecretKey::generate(),
-            auth: [7; 16],
+            keys: DeviceKeys::generate(),
             endpoint,
             answers,
             received,
@@ -68,12 +72,7 @@ impl Device {
     }
 
     pub fn subscription(&self) -> Value {
-        let public = Sec1Point::from(self.secret.public_key());
-        json!({
-            "endpoint": self.endpoint,
-            "p256dh": BASE64_URL_SAFE_NO_PAD.encode(public.as_bytes()),
-            "auth": BASE64_URL_SAFE_NO_PAD.encode(self.auth),
-        })
+        self.keys.add_to(json!({ "endpoint": self.endpoint }))
     }
 
     pub fn answer_next(&self, status: u16) {
@@ -94,7 +93,7 @@ impl Device {
         let (headers, body) = next.expect("no push came").unwrap();
         Received {
             headers,
-            message: serde_json::from_slice(&self.decrypt(&body)).unwrap(),
+            message: self.keys.open(&body),
         }
     }
 
@@ -111,9 +110,29 @@ impl Device {
     pub async fn drain(&mut self, quiet: Duration) -> Vec<Value> {
         let mut messages = Vec::new();
         while let Ok(Some((_, body))) = tokio::time::timeout(quiet, self.received.recv()).await {
-            messages.push(serde_json::from_slice(&self.decrypt(&body)).unwrap());
+            messages.push(self.keys.open(&body));
         }
         messages
+    }
+}
+
+impl DeviceKeys {
+    pub fn generate() -> Self {
+        Self {
+            secret: SecretKey::generate(),
+            auth: [7; 16],
+        }
+    }
+
+    pub fn add_to(&self, mut subscription: Value) -> Value {
+        let public = Sec1Point::from(self.secret.public_key());
+        subscription["p256dh"] = json!(BASE64_URL_SAFE_NO_PAD.encode(public.as_bytes()));
+        subscription["auth"] = json!(BASE64_URL_SAFE_NO_PAD.encode(self.auth));
+        subscription
+    }
+
+    pub fn open(&self, body: &[u8]) -> Value {
+        serde_json::from_slice(&self.decrypt(body)).unwrap()
     }
 
     /// RFC 8291, from the side of the device.
