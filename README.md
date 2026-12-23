@@ -103,7 +103,7 @@ The crate is also a library, for a relay or another server that wants to do push
 
 ```toml
 [dependencies]
-nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.5.0" }
+nostr-push-server = { git = "https://github.com/nogringo/nostr-push-server", tag = "v0.6.0" }
 ```
 
 `PushServer::new` takes its settings and its keys. `router()` gives an axum router to nest where `public_url` says. A relay in the same program calls `token_of`, `is_valid` and `notify` in place of the HTTP requests of NIP-9a. [iolite-server](https://github.com/nogringo/iolite-server) uses it this way.
