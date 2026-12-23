@@ -108,9 +108,14 @@ async fn a_large_event_is_only_named() {
     let callback = server.callback_of(&mut device).await;
     let named =
         |id: u64| json!({ "id": format!("{id:064x}"), "relay": "wss://inbox.example.com/" });
+    let named_wrap = |id: u64| {
+        let mut message = named(id);
+        message["kind"] = 1059.into();
+        message
+    };
 
     server.notify(&callback, &wrap(1, 4000)).await;
-    assert_eq!(device.next().await.message, named(1));
+    assert_eq!(device.next().await.message, named_wrap(1));
 
     server.notify(&callback, &named(2)).await;
     assert_eq!(
@@ -127,7 +132,7 @@ async fn a_large_event_is_only_named() {
     assert!(device.next().await.message["event"].is_object());
     assert_eq!(
         device.next().await.message,
-        named(3),
+        named_wrap(3),
         "the push service takes less than others"
     );
 }

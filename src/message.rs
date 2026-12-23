@@ -1,7 +1,15 @@
-use serde::Serialize;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::webpush::MAX_PLAINTEXT;
+
+const FOUR_WEEKS: Duration = Duration::from_secs(4 * 7 * 24 * 3600);
+
+/// An ephemeral event (NIP-01) means nothing to a device that was away, such as the call of someone who
+/// hung up since.
+const EPHEMERAL: Duration = Duration::from_secs(60);
 
 /// What a device receives, as one JSON object.
 #[derive(Debug, Clone)]
@@ -21,10 +29,21 @@ pub enum Message {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Payload<'a> {
-    Callback { callback: &'a str },
-    Event { event: &'a RawValue },
-    Id { id: &'a str, relay: &'a str },
-    Sync { sync: bool },
+    Callback {
+        callback: &'a str,
+    },
+    Event {
+        event: &'a RawValue,
+    },
+    Id {
+        id: &'a str,
+        relay: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<u16>,
+    },
+    Sync {
+        sync: bool,
+    },
 }
 
 impl Message {
@@ -54,9 +73,37 @@ impl Message {
     pub fn short_payload(&self) -> Vec<u8> {
         encode(&match self {
             Self::Callback(callback) => Payload::Callback { callback },
-            Self::Event { id, relay, .. } => Payload::Id { id, relay },
+            Self::Event { id, relay, .. } => Payload::Id {
+                id,
+                relay,
+                kind: self.kind(),
+            },
             Self::Sync => Payload::Sync { sync: true },
         })
+    }
+
+    /// The kind of the event, when the relay gave it.
+    fn kind(&self) -> Option<u16> {
+        #[derive(Deserialize)]
+        struct Kind {
+            kind: u16,
+        }
+        match self {
+            Self::Event {
+                event: Some(event), ..
+            } => serde_json::from_str::<Kind>(event.get())
+                .ok()
+                .map(|event| event.kind),
+            _ => None,
+        }
+    }
+
+    /// How long a push service keeps it for a device that is away.
+    pub fn lasts(&self) -> Duration {
+        match self.kind() {
+            Some(20_000..30_000) => EPHEMERAL,
+            _ => FOUR_WEEKS,
+        }
     }
 
     /// A push service keeps the last message of a topic only. On an event, it would erase the one before.
@@ -91,6 +138,28 @@ mod tests {
 
         let too_large = event(MAX_PLAINTEXT - overhead + 1).payload();
         assert_eq!(too_large, br#"{"id":"ab","relay":"wss://relay.example"}"#);
+    }
+
+    #[test]
+    fn an_ephemeral_event_does_not_wait_for_a_device_that_is_away() {
+        let of_kind = |kind: u16, content: usize| {
+            let content = "x".repeat(content);
+            let event = format!(r#"{{"id":"ab","kind":{kind},"content":"{content}"}}"#);
+            Message::Event {
+                id: "ab".into(),
+                relay: "wss://relay.example".into(),
+                event: Some(RawValue::from_string(event).unwrap()),
+            }
+        };
+        assert_eq!(of_kind(21059, 0).lasts(), EPHEMERAL);
+        assert_eq!(of_kind(1059, 0).lasts(), FOUR_WEEKS);
+        assert_eq!(event(0).lasts(), FOUR_WEEKS);
+        assert_eq!(Message::Sync.lasts(), FOUR_WEEKS);
+        // the device cannot always fetch it: it has to know what it missed
+        assert_eq!(
+            of_kind(21059, MAX_PLAINTEXT).payload(),
+            br#"{"id":"ab","relay":"wss://relay.example","kind":21059}"#
+        );
     }
 
     #[test]

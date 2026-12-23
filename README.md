@@ -33,8 +33,10 @@ It never connects to a relay and knows no Nostr account. The app subscribes on i
    | --- | --- |
    | `{"callback": "<url>"}` | The answer to a subscription. |
    | `{"event": {...}}` | The event, as the relay gave it. |
-   | `{"id": "<id>", "relay": "<url>"}` | An event that did not fit, or that the relay did not give. Fetch it there. |
+   | `{"id": "<id>", "relay": "<url>", "kind": 1059}` | An event that did not fit, or that the relay did not give. Fetch it there. `kind` is only there when the relay gave the event. |
    | `{"sync": true}` | Events were held back. Read your relays. |
+
+   A push waits up to four weeks for a device that is away, and one minute when it is about an ephemeral event (kinds 20000 to 29999).
 
    The server does not check events. Check the id and the signature, and ignore what you did not subscribe to.
 

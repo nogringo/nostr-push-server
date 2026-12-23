@@ -14,8 +14,6 @@ use crate::message::Message;
 use crate::token::{Subscription, WebPush};
 use crate::webpush::{self, Vapid};
 
-const FOUR_WEEKS_SECS: u32 = 2_419_200;
-
 /// A VAPID token is signed again when less than this is left of it.
 const VAPID_MARGIN: Duration = Duration::from_secs(3600);
 
@@ -97,34 +95,28 @@ impl Sender {
         let _turn = service.acquire().await.expect("never closed");
 
         let payload = message.payload();
-        let outcome = self.request(&url, to, &payload, message.topic()).await;
+        let outcome = self.request(&url, to, &payload, message).await;
         let short = message.short_payload();
         if outcome == Outcome::Refused(StatusCode::PAYLOAD_TOO_LARGE) && short.len() < payload.len()
         {
-            return self.request(&url, to, &short, message.topic()).await;
+            return self.request(&url, to, &short, message).await;
         }
         outcome
     }
 
-    async fn request(
-        &self,
-        url: &Url,
-        to: &WebPush,
-        payload: &[u8],
-        topic: Option<&str>,
-    ) -> Outcome {
+    async fn request(&self, url: &Url, to: &WebPush, payload: &[u8], message: &Message) -> Outcome {
         let Ok(body) = webpush::encrypt(&to.p256dh, &to.auth, payload) else {
             return Outcome::Unusable;
         };
         let mut request = self
             .client
             .post(url.clone())
-            .header("TTL", FOUR_WEEKS_SECS)
+            .header("TTL", message.lasts().as_secs())
             .header("Urgency", "high")
             .header(header::CONTENT_ENCODING, "aes128gcm")
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::AUTHORIZATION, self.authorization(url));
-        if let Some(topic) = topic {
+        if let Some(topic) = message.topic() {
             request = request.header("Topic", topic);
         }
         match request.body(body).send().await {

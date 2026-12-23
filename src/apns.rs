@@ -23,8 +23,6 @@ pub const MAX_PAYLOAD: usize = 4096;
 /// Apple refuses a token older than an hour, and one made again within 20 minutes.
 const TOKEN_LIFETIME: Duration = Duration::from_secs(40 * 60);
 
-const FOUR_WEEKS_SECS: u64 = 2_419_200;
-
 /// The key of a team, which reaches every app of that team.
 pub struct ApnsKey {
     team_id: String,
@@ -220,7 +218,7 @@ impl ApnsSender {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
-            + FOUR_WEEKS_SECS;
+            + message.lasts().as_secs();
         let mut request = self
             .client
             .post(url)
